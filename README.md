@@ -100,7 +100,11 @@ The opt-in final-disk bridge is for GoUploads OriginalOnly with a **local TUS
 spool**. Allow GoUploads to own private staging and point the final adapter
 to a Laravel disk. Pass the same resolved prefix (for example,
 `uploadConfig.Public.Prefix`) to `NewFinalDisk`; do not configure a second
-prefix for the disk adapter. A private disk's
+prefix for the disk adapter. Use a canonical prefix such as
+`media/product-photos` (lowercase, no spaces or repeated or edge hyphens).
+The adapter rejects a noncanonical prefix at startup and refuses any final
+write outside the configured namespace rather than sending it to the spool.
+A private disk's
 URL should be issued by the Laravel application, not persisted by the adapter.
 The bridge does not replace distributed S3 TUS sessions or their multipart
 coordination; an S3 final disk does not imply S3 staging.
