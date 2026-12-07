@@ -1,0 +1,10 @@
+.DS_Store
+.idea
+.vscode
+.openidea
+.zed
+.cache
+.go-cache
+cover.html
+tmp/
+/.env
