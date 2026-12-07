@@ -109,39 +109,19 @@ func runLaravelTUS(t *testing.T, hostDB, driver string, onS3, nativeFinalDisk bo
 	}
 	tusPath := mounted + "/tus"
 	newHost := func(migrate bool) (*uploads, *laravel.App, *httptest.Server, func()) {
-		var (
-			adapter      *uploads
-			closeUploads func()
-			err          error
-			conn         *db.DB
-		)
-		if nativeFinalDisk {
-			conn, err = db.Open(db.Config{URL: hostDSN}, postgres.Driver, mysql.Driver, sqlite.Driver)
-			if err != nil {
-				t.Fatal(err)
-			}
-			adapter, _, closeUploads, err = newLaravelOwnedUploads(ctx, conn, hostDSN, hostDB, prefix, storageCfg, finalStorage, migrate)
-		} else {
-			adapter, closeUploads, err = newUploads(ctx, hostDB, hostDSN, prefix, storageCfg, migrate, finalStorage)
-		}
-		if err != nil {
-			if conn != nil {
-				_ = conn.Close()
-			}
-			t.Fatal(err)
-		}
-		appOpts := options(root, key, hostDSN, driver, primaryDisk, adapter)
+		u, conn, closeUploads := openUploadFixture(t, ctx, uploadFixtureOptions{
+			dsn: hostDSN, dialect: hostDB, prefix: prefix, config: storageCfg, storage: finalStorage, native: nativeFinalDisk,
+		}, migrate)
+		appOpts := options(root, key, hostDSN, driver, primaryDisk, u)
 		appOpts.DB = conn
 		app, err := laravel.New(appOpts)
 		if err != nil {
 			closeUploads()
-			if conn != nil {
-				_ = conn.Close()
-			}
+			closeLaravelFixtureDB(conn)
 			t.Fatal(err)
 		}
 		srv := httptest.NewServer(app)
-		return adapter, app, srv, func() { srv.Close(); _ = app.Close(); closeUploads() }
+		return u, app, srv, func() { srv.Close(); _ = app.Close(); closeUploads() }
 	}
 	first, app, srv, closeHost := newHost(true)
 	defer func() { closeHost() }()
@@ -257,6 +237,40 @@ func runLaravelTUS(t *testing.T, hostDB, driver string, onS3, nativeFinalDisk bo
 	}
 	owner.call(t, srv.URL, "POST", tusPath, head, nil, 403) // Former draft can no longer upload.
 	t.Log("resumed upload, finalized after restart, and verified private reads and publication")
+}
+
+type uploadFixtureOptions struct {
+	dsn, dialect, prefix string
+	config               host.StorageConfig
+	storage              host.Storage
+	native               bool
+}
+
+func openUploadFixture(t *testing.T, ctx context.Context, opts uploadFixtureOptions, migrate bool) (*uploads, *db.DB, func()) {
+	t.Helper()
+	if !opts.native {
+		u, closeUploads, err := newUploads(ctx, opts.dialect, opts.dsn, opts.prefix, opts.config, migrate, opts.storage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u, nil, closeUploads
+	}
+	conn, err := db.Open(db.Config{URL: opts.dsn}, postgres.Driver, mysql.Driver, sqlite.Driver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _, closeUploads, err := newLaravelOwnedUploads(ctx, conn, opts.dsn, opts.dialect, opts.prefix, opts.config, opts.storage, migrate)
+	if err != nil {
+		closeLaravelFixtureDB(conn)
+		t.Fatal(err)
+	}
+	return u, conn, closeUploads
+}
+
+func closeLaravelFixtureDB(conn *db.DB) {
+	if conn != nil {
+		_ = conn.Close()
+	}
 }
 
 func nativeFinalStorageFixture(t *testing.T, root string, previous host.StorageConfig, disk config.Disk, onS3 bool,
@@ -412,7 +426,9 @@ func expireHandedOffS3Upload(t *testing.T, store host.TusStore) {
 	}
 }
 
-func requireQueuedUpload(t *testing.T, appCtx context.Context, adapter *uploads, hostDB string, fileID, draftID int64, native bool) {
+func requireQueuedUpload(
+	t *testing.T, appCtx context.Context, adapter *uploads, hostDB string, fileID, draftID int64, native bool,
+) {
 	t.Helper()
 	nativeJobs, err := db.Table("jobs").Count(appCtx)
 	if err != nil || nativeJobs != 0 {

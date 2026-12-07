@@ -50,7 +50,10 @@ func newLaravelOwnedUploads(
 	if err != nil {
 		return nil, nil, cleanup, err
 	}
-	jobs := pgsql.TableNames{Jobs: tables.Jobs, FailedJobs: tables.FailedJobs, Idempotency: "gouploads_outbox_idempotency_keys", Replays: "gouploads_replays"}
+	jobs := pgsql.TableNames{
+		Jobs: tables.Jobs, FailedJobs: tables.FailedJobs,
+		Idempotency: "gouploads_outbox_idempotency_keys", Replays: "gouploads_replays",
+	}
 	if migrate {
 		if err := pgmigrate.ApplyEmbeddedLayout(ctx, conn.Pool(), jobs, "gouploads_outbox_history"); err != nil {
 			return nil, nil, cleanup, err

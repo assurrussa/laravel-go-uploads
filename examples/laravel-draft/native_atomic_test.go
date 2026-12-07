@@ -40,7 +40,7 @@ func nativeFileAndOutbox(t *testing.T, engine string) {
 	}
 	defer cleanup()
 	files := runtime.Files
-	checkForeignFileConnection(t, dsn, ctx, files)
+	checkForeignFileConnection(t, ctx, dsn, files)
 	producer, err := laraveloutbox.NewProducer(conn, nativeUploadJobs)
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +130,7 @@ func checkSavepointIsolation(t *testing.T, ctx context.Context, files host.Origi
 	requireNativeCount(t, ctx, "host_probe", 1)
 }
 
-func checkForeignFileConnection(t *testing.T, dsn string, original context.Context, files host.OriginalFilePersistence) {
+func checkForeignFileConnection(t *testing.T, original context.Context, dsn string, files host.OriginalFilePersistence) {
 	t.Helper()
 	foreign, err := db.Open(db.Config{URL: dsn}, postgres.Driver, mysql.Driver, sqlite.Driver)
 	if err != nil {
