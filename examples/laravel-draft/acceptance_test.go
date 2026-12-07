@@ -171,9 +171,11 @@ func runLaravelTUS(t *testing.T, hostDB, driver string, onS3, nativeFinalDisk bo
 	chunk := func(offset int) http.Header {
 		return http.Header{"Content-Type": {"application/offset+octet-stream"}, "Upload-Offset": {strconv.Itoa(offset)}}
 	}
-	owner.call(t, srv.URL, "PATCH", upload, chunk(0), make([]byte, (8<<20)+1), 413)
+	oversize := make([]byte, (8<<20)+1)
+	owner.call(t, srv.URL, "PATCH", upload, chunk(0), oversize, 413)
+	owner.callReader(t, srv.URL, "PATCH", upload, chunk(0), &streamBody{bytes.NewReader(oversize)}, 413)
 	owner.requireUploadOffset(t, srv.URL, upload, 0)
-	owner.call(t, srv.URL, "PATCH", upload, chunk(0), data[:startBytes], 204)
+	owner.callReader(t, srv.URL, "PATCH", upload, chunk(0), &streamBody{bytes.NewReader(data[:startBytes])}, 204)
 
 	closeHost()
 	adapter, app, srv, closeNext := newHost(true) // Same durable DB, disk and cookie key. No worker.
@@ -255,7 +257,7 @@ func openUploadFixture(t *testing.T, ctx context.Context, opts uploadFixtureOpti
 		}
 		return u, nil, closeUploads
 	}
-	conn, err := db.Open(db.Config{URL: opts.dsn}, postgres.Driver, mysql.Driver, sqlite.Driver)
+	conn, err := db.Open(nativeDBConfig(opts.dialect, opts.dsn), postgres.Driver, mysql.Driver, sqlite.Driver)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +281,7 @@ func nativeFinalStorageFixture(t *testing.T, root string, previous host.StorageC
 ) (host.StorageConfig, config.Disk, host.Storage) {
 	t.Helper()
 	cfg := localStorage(filepath.Join(root, "gouploads-stage"))
-	cfg.Public.Prefix = previous.Public.Prefix
+	cfg.Public.Prefix = "native-final/" + previous.Public.Prefix
 	staging, err := host.NewStorage(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -566,6 +568,10 @@ type client struct {
 	http  *http.Client
 	token string
 }
+
+// streamBody hides the concrete reader length from net/http.
+type streamBody struct{ io.Reader }
+
 type response struct {
 	header http.Header
 	body   []byte
@@ -603,7 +609,12 @@ func (c client) requireUploadOffset(t *testing.T, base, upload string, want int)
 
 func (c client) call(t *testing.T, base, method, path string, header http.Header, raw []byte, want int) response {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), method, base+path, bytes.NewReader(raw))
+	return c.callReader(t, base, method, path, header, bytes.NewReader(raw), want)
+}
+
+func (c client) callReader(t *testing.T, base, method, path string, header http.Header, bodyReader io.Reader, want int) response {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, base+path, bodyReader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -640,7 +651,7 @@ func encodeMetadata(fields [][2]string) string {
 
 func nativeHostDSN(t *testing.T, dialect, dsn string) string {
 	t.Helper()
-	if dialect == "sqlite" {
+	if dialect != "postgres" {
 		return dsn
 	}
 	u, err := url.Parse(dsn)
@@ -648,13 +659,17 @@ func nativeHostDSN(t *testing.T, dialect, dsn string) string {
 		t.Fatal(err)
 	}
 	q := u.Query()
-	if dialect == "postgres" {
-		q.Set("search_path", "public")
-	} else {
-		q.Set("transaction_isolation", "'READ-COMMITTED'")
-	}
+	q.Set("search_path", "public")
 	u.RawQuery = q.Encode()
 	return u.String()
+}
+
+func nativeDBConfig(dialect, dsn string) db.Config {
+	cfg := db.Config{URL: dsn}
+	if dialect == "mysql" {
+		cfg.Init = []string{"SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"}
+	}
+	return cfg
 }
 
 func isolatedHostDB(t *testing.T, driver string) string {

@@ -28,7 +28,7 @@ func TestNativeFileAndOutbox(t *testing.T) {
 func nativeFileAndOutbox(t *testing.T, engine string) {
 	t.Helper()
 	dsn := nativeHostDSN(t, engine, isolatedHostDB(t, engine))
-	conn, err := db.Open(db.Config{URL: dsn}, postgres.Driver, mysql.Driver, sqlite.Driver)
+	conn, err := db.Open(nativeDBConfig(engine, dsn), postgres.Driver, mysql.Driver, sqlite.Driver)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -149,7 +149,10 @@ func configureUploads(
 		}{
 			{"outbox_schema_versions", outboxmigrations.FS}, {"gouploads_schema_versions", files},
 		} {
-			provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, item.files, goose.WithTableName(item.name))
+			provider, err := goose.NewProvider(
+				goose.DialectPostgres, sqlDB, item.files,
+				goose.WithTableName(item.name), goose.WithDisableGlobalRegistry(true),
+			)
 			if err != nil {
 				return nil, err
 			}
