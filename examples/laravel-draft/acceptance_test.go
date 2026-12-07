@@ -259,7 +259,9 @@ func openUploadFixture(t *testing.T, ctx context.Context, opts uploadFixtureOpti
 	if err != nil {
 		t.Fatal(err)
 	}
-	u, _, closeUploads, err := newLaravelOwnedUploads(ctx, conn, opts.dsn, opts.dialect, opts.prefix, opts.config, opts.storage, migrate)
+	u, _, closeUploads, err := newLaravelOwnedUploads(
+		ctx, conn, opts.dsn, opts.dialect, opts.prefix, opts.config, opts.storage, migrate,
+	)
 	if err != nil {
 		closeLaravelFixtureDB(conn)
 		t.Fatal(err)
