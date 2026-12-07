@@ -123,7 +123,7 @@ func createFileAndJob(ctx context.Context, files *sqlfiles.Store, queue *sqloutb
 }
 
 func finalizeConcurrently(
-	t *testing.T, files *sqlfiles.Store, key, binding string, create func(context.Context) (host.File, error),
+	t *testing.T, files host.OriginalFilePersistence, key, binding string, create func(context.Context) (host.File, error),
 ) int64 {
 	t.Helper()
 	ctx := t.Context()

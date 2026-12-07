@@ -10,3 +10,14 @@
   and exercise both original storage providers before reporting
   readiness. Exercise authorization, session renewal, restored offsets, and real finalization.
 - Do not change the GoUploads core or Flint, publish tags, or add automatic CI under this scope.
+
+## Native-driver follow-up
+
+- A configured Laravel writer connection and transaction own application writes;
+  the Outbox producer must reject pool fallback and mismatched connections.
+- Keep GoUploads resumable session handling and durable worker recovery. Let
+  Laravel's named disk own the final file, including private delivery.
+- An isolated proof is not the production integration. To call the combined
+  adapter ready, verify real upload metadata and the actual job commit or roll
+  back together, resume on restart, and test the native disk on all three SQL
+  engines. Keep the previous PR and dependency pins separate.

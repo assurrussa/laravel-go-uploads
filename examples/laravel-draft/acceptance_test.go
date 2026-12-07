@@ -38,6 +38,8 @@ import (
 	"go.laravel.com/session"
 	"go.laravel.com/storage"
 	"go.laravel.com/web"
+
+	laraveluploads "github.com/assurrussa/laravel-go-uploads/drivers/gouploads"
 )
 
 func TestStandaloneLaravelTUS(t *testing.T) {
@@ -62,12 +64,42 @@ func TestStandaloneLaravelTUSOnS3(t *testing.T) {
 	}
 }
 
+func TestLaravelFinalDisk(t *testing.T) {
+	for _, engine := range []string{"postgres", "mysql", "sqlite"} {
+		t.Run(engine, func(t *testing.T) {
+			t.Run("local", func(t *testing.T) { runLaravelTUS(t, engine, "database", false, true) })
+			t.Run("s3", func(t *testing.T) {
+				if os.Getenv("LARAVEL_UPLOAD_TEST_S3_ENDPOINT") == "" {
+					if os.Getenv("LARAVEL_UPLOAD_TEST_REQUIRE_S3") == "1" {
+						t.Fatal("requires S3 fixture")
+					}
+					t.Skip("requires S3 fixture")
+				}
+				runLaravelTUS(t, engine, "database", true, true)
+			})
+		})
+	}
+}
+
 func standaloneLaravelTUS(t *testing.T, hostDB, driver string, onS3 bool) {
 	t.Helper()
+	runLaravelTUS(t, hostDB, driver, onS3, false)
+}
+
+func runLaravelTUS(t *testing.T, hostDB, driver string, onS3, nativeFinalDisk bool) {
+	t.Helper()
 	hostDSN := isolatedHostDB(t, hostDB)
+	if nativeFinalDisk {
+		hostDSN = nativeHostDSN(t, hostDB, hostDSN)
+	}
 	root, key := t.TempDir(), crypt.GenerateKey(crypt.AES256CBC)
 	ctx := t.Context()
 	storageCfg, primaryDisk, startBytes := uploadStorageFixture(t, root, onS3)
+	var finalStorage host.Storage
+	if nativeFinalDisk {
+		storageCfg, primaryDisk, finalStorage = nativeFinalStorageFixture(t, root, storageCfg, primaryDisk, onS3)
+	}
+
 	password := uuid.NewString()
 
 	// One variant uses the package default, the other checks a nested project prefix.
@@ -77,13 +109,35 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string, onS3 bool) {
 	}
 	tusPath := mounted + "/tus"
 	newHost := func(migrate bool) (*uploads, *laravel.App, *httptest.Server, func()) {
-		adapter, closeUploads, err := newUploads(ctx, hostDB, hostDSN, prefix, storageCfg, migrate)
+		var (
+			adapter      *uploads
+			closeUploads func()
+			err          error
+			conn         *db.DB
+		)
+		if nativeFinalDisk {
+			conn, err = db.Open(db.Config{URL: hostDSN}, postgres.Driver, mysql.Driver, sqlite.Driver)
+			if err != nil {
+				t.Fatal(err)
+			}
+			adapter, _, closeUploads, err = newLaravelOwnedUploads(ctx, conn, hostDSN, hostDB, prefix, storageCfg, finalStorage, migrate)
+		} else {
+			adapter, closeUploads, err = newUploads(ctx, hostDB, hostDSN, prefix, storageCfg, migrate, finalStorage)
+		}
 		if err != nil {
+			if conn != nil {
+				_ = conn.Close()
+			}
 			t.Fatal(err)
 		}
-		app, err := laravel.New(options(root, key, hostDSN, driver, primaryDisk, adapter))
+		appOpts := options(root, key, hostDSN, driver, primaryDisk, adapter)
+		appOpts.DB = conn
+		app, err := laravel.New(appOpts)
 		if err != nil {
 			closeUploads()
+			if conn != nil {
+				_ = conn.Close()
+			}
 			t.Fatal(err)
 		}
 		srv := httptest.NewServer(app)
@@ -160,10 +214,10 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string, onS3 bool) {
 	}
 	owner.call(t, srv.URL, "PATCH", upload, chunk(startBytes), data[startBytes:], 204)
 	fileID := completeUpload(t, owner, other, srv.URL, upload)
-	if onS3 {
+	if onS3 && !nativeFinalDisk {
 		expireHandedOffS3Upload(t, adapter.store)
 	}
-	requireQueuedUpload(t, appCtx, adapter, hostDB, fileID, product.ID)
+	requireQueuedUpload(t, appCtx, adapter, hostDB, fileID, product.ID, nativeFinalDisk)
 	photoPath := fmt.Sprintf("/drafts/%d/photo", product.ID)
 	owner.call(t, srv.URL, "GET", photoPath, nil, nil, 404)
 
@@ -171,9 +225,14 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string, onS3 bool) {
 	adapter, app, srv, closeNext = newHost(false) // Restart after enqueue; worker starts explicitly.
 	closeHost = closeNext
 	appCtx = app.Context(ctx)
-	stopWorker := startUploadWorker(t, adapter)
+	stopWorker := startUploadWorker(t, appCtx, adapter)
 	defer stopWorker()
 	keyOnDisk := waitForFinalizedKey(t, adapter.files, fileID, storageCfg.Public.Prefix)
+	if nativeFinalDisk {
+		if _, err := os.Stat(filepath.Join(storageCfg.Local.Root, keyOnDisk)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("final object unexpectedly written to the GoUploads stage: %v", err)
+		}
+	}
 	// The test host controls attachment and publication of the same row.
 	if err := model.Update(appCtx, &product, db.Values{"photo_key": keyOnDisk, "is_draft": false}); err != nil {
 		t.Fatal(err)
@@ -198,6 +257,25 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string, onS3 bool) {
 	}
 	owner.call(t, srv.URL, "POST", tusPath, head, nil, 403) // Former draft can no longer upload.
 	t.Log("resumed upload, finalized after restart, and verified private reads and publication")
+}
+
+func nativeFinalStorageFixture(t *testing.T, root string, previous host.StorageConfig, disk config.Disk, onS3 bool,
+) (host.StorageConfig, config.Disk, host.Storage) {
+	t.Helper()
+	cfg := localStorage(filepath.Join(root, "gouploads-stage"))
+	cfg.Public.Prefix = previous.Public.Prefix
+	staging, err := host.NewStorage(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalStorage, err := laraveluploads.NewFinalDisk(staging, storage.Use("local"), cfg.Public.Prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !onS3 {
+		disk = config.LocalDisk{Root: filepath.Join(root, "laravel-final")}
+	}
+	return cfg, disk, finalStorage
 }
 
 func uploadStorageFixture(t *testing.T, root string, onS3 bool) (host.StorageConfig, config.Disk, int) {
@@ -334,14 +412,14 @@ func expireHandedOffS3Upload(t *testing.T, store host.TusStore) {
 	}
 }
 
-func requireQueuedUpload(t *testing.T, appCtx context.Context, adapter *uploads, hostDB string, fileID, draftID int64) {
+func requireQueuedUpload(t *testing.T, appCtx context.Context, adapter *uploads, hostDB string, fileID, draftID int64, native bool) {
 	t.Helper()
 	nativeJobs, err := db.Table("jobs").Count(appCtx)
 	if err != nil || nativeJobs != 0 {
 		t.Fatalf("GoUploads touched Laravel queue: %d (%v)", nativeJobs, err)
 	}
 	jobsTable := "gouploads_jobs"
-	if hostDB == "postgres" {
+	if hostDB == "postgres" && !native {
 		jobsTable = "gouploads.jobs"
 	}
 	privateJobs, err := db.Table(jobsTable).Count(appCtx)
@@ -355,12 +433,22 @@ func requireQueuedUpload(t *testing.T, appCtx context.Context, adapter *uploads,
 	}
 }
 
-func startUploadWorker(t *testing.T, adapter *uploads) func() {
+func startUploadWorker(t *testing.T, ctx context.Context, adapter *uploads) func() {
 	t.Helper()
-	workerCtx, stop := context.WithCancel(t.Context())
+	worker := adapter.worker
+	closeWorker := func() {}
+	if adapter.openWorker != nil {
+		var err error
+		worker, closeWorker, err = adapter.openWorker(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	workerCtx, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- adapter.worker.Run(workerCtx) }()
+	go func() { done <- worker.Run(workerCtx) }()
 	return func() {
+		defer closeWorker()
 		stop()
 		select {
 		case err := <-done:
@@ -530,6 +618,25 @@ func encodeMetadata(fields [][2]string) string {
 		parts = append(parts, field[0]+" "+base64.StdEncoding.EncodeToString([]byte(field[1])))
 	}
 	return strings.Join(parts, ",")
+}
+
+func nativeHostDSN(t *testing.T, dialect, dsn string) string {
+	t.Helper()
+	if dialect == "sqlite" {
+		return dsn
+	}
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	if dialect == "postgres" {
+		q.Set("search_path", "public")
+	} else {
+		q.Set("transaction_isolation", "'READ-COMMITTED'")
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 func isolatedHostDB(t *testing.T, driver string) string {

@@ -93,3 +93,29 @@ cleanup runs before the worker and must preserve the staging object after
 handoff. MySQL and SQLite also exercise concurrent completion and atomic
 rollback. The example does not promise browser-managed retries, an existing
 database migration, distributed SQLite, or production AWS acceptance.
+
+### Host-owned Laravel transactions and final disks (opt-in)
+
+The opt-in final-disk bridge is for GoUploads OriginalOnly with a **local TUS
+spool**. Allow GoUploads to own private staging and point the final adapter
+to a Laravel disk and the same configured final prefix. A private disk's
+URL should be issued by the Laravel application, not persisted by the adapter.
+The bridge does not replace distributed S3 TUS sessions or their multipart
+coordination; an S3 final disk does not imply S3 staging.
+
+The Laravel transaction producer stages a normal Outbox job via the existing
+backend's insert logic. It needs an explicit Outbox table, distinct from native
+Laravel `jobs`, and refuses writes without the configured connection's current
+transaction. Its job ID is provisional until the application commits. The
+producer never starts a worker. The native example wires it to the existing
+GoUploads metadata repository through `HostTransaction` and `HostReader`.
+MySQL uses READ COMMITTED. The local TUS spool and the worker keep their
+existing lifecycle. The PostgreSQL example opens its pgx worker only when the
+consumer is started, not on the request-only path. S3 multipart staging and
+per-file diagnostic job associations are not part of this integration.
+
+
+Mount persistent private storage for GoUploads' local staging, including
+`<Local.Root>/tmp/tus`, and make the staging files readable by the upload
+worker. Keep that volume when replacing a web process. A final disk on S3
+does not make the local spool durable or shared across independent replicas.
