@@ -3,9 +3,11 @@ package gouploads
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"path"
+	"regexp"
 	"strings"
 
 	"github.com/assurrussa/gouploads/host"
@@ -23,7 +25,12 @@ type FinalDisk struct {
 
 var _ host.Storage = (*FinalDisk)(nil)
 
+// Fixed points of GoUploads' final directory segment sanitizer: no whitespace,
+// uppercase, repeated hyphens, leading/trailing hyphens, or other punctuation.
+var finalPrefixSegment = regexp.MustCompile(`^[a-z0-9][a-z0-9_]*(-[a-z0-9_]+)*$`)
+
 // NewFinalDisk binds a Laravel disk and the same final prefix as GoUploads.
+// Use an explicit canonical prefix: the adapter does not rewrite it.
 // It does not create clients, ask for public URLs, or manage TUS sessions.
 // Pass a resolved disk or use a Laravel application context for named disks.
 func NewFinalDisk(staging host.Storage, disk *storage.Disk, prefix string) (*FinalDisk, error) {
@@ -33,6 +40,11 @@ func NewFinalDisk(staging host.Storage, disk *storage.Disk, prefix string) (*Fin
 	if !diskKey(prefix) || under(prefix, "tmp") {
 		return nil, errors.New("gouploads: final prefix must be relative and outside temporary storage")
 	}
+	for segment := range strings.SplitSeq(prefix, "/") {
+		if !finalPrefixSegment.MatchString(segment) {
+			return nil, errors.New("gouploads: final prefix must use canonical lowercase GoUploads path segments")
+		}
+	}
 	return &FinalDisk{staging: staging, disk: disk, prefix: prefix}, nil
 }
 
@@ -41,7 +53,9 @@ func (s *FinalDisk) SavePersist(ctx context.Context, in host.SaveFileInput) (hos
 		return host.StoredFile{}, fs.ErrInvalid
 	}
 	if !under(in.Dir, s.prefix) {
-		return s.staging.SavePersist(ctx, in)
+		// In OriginalOnly, SavePersist writes a completed artifact, never
+		// a staged chunk. Fail if the runtime and disk prefixes disagree.
+		return host.StoredFile{}, fmt.Errorf("gouploads: final destination outside Laravel disk prefix: %w", fs.ErrInvalid)
 	}
 	if err := in.Validate(); err != nil {
 		return host.StoredFile{}, err
