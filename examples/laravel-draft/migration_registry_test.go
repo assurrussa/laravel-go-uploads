@@ -31,7 +31,7 @@ func checkMigrationRegistryIsolation(t *testing.T, engine string) {
 		}, nil)
 	t.Cleanup(goose.ResetGlobalMigrations)
 
-	_, closeUploads, err := newUploads(t.Context(), engine, dsn, "", localStorage(t.TempDir()), true)
+	_, closeUploads, err := newUploads(t.Context(), engine, dsn, "", localStorage(t.TempDir()), true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

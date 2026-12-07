@@ -48,17 +48,18 @@ type draft struct {
 }
 
 type uploads struct {
-	files  host.FileRepository
-	worker *outbox.Service
-	store  host.TusStore
-	tus    *laraveluploads.TUS
+	files      host.FileRepository
+	worker     *outbox.Service
+	openWorker func(context.Context) (*outbox.Service, func(), error)
+	store      host.TusStore
+	tus        *laraveluploads.TUS
 }
 
 func newUploads(
-	ctx context.Context, dialect, dsn, prefix string, storageCfg host.StorageConfig, migrate bool,
+	ctx context.Context, dialect, dsn, prefix string, storageCfg host.StorageConfig, migrate bool, finalStorage host.Storage,
 ) (*uploads, func(), error) {
 	if dialect != "postgres" {
-		return newSQLUploads(ctx, dialect, dsn, prefix, storageCfg, migrate)
+		return newSQLUploads(ctx, dialect, dsn, prefix, storageCfg, migrate, finalStorage)
 	}
 	// Older PostgreSQL installations retain the same migrations and tables.
 	// This example places the unchanged runtime in an isolated schema in the same
@@ -86,7 +87,7 @@ func newUploads(
 		return nil, nil, err
 	}
 	closePool := func() { _ = client.Close() }
-	result, err := configureUploads(ctx, client, prefix, storageCfg, migrate)
+	result, err := configureUploads(ctx, client, prefix, storageCfg, migrate, finalStorage)
 	if err != nil {
 		closePool()
 		return nil, nil, err
@@ -95,7 +96,7 @@ func newUploads(
 }
 
 func newSQLUploads(
-	ctx context.Context, dialect, dsn, prefix string, storageCfg host.StorageConfig, migrate bool,
+	ctx context.Context, dialect, dsn, prefix string, storageCfg host.StorageConfig, migrate bool, finalStorage host.Storage,
 ) (*uploads, func(), error) {
 	driver := sqlite.Driver
 	if dialect == "mysql" {
@@ -116,7 +117,9 @@ func newSQLUploads(
 		}
 	}
 	log := host.NewSlogLogger(slog.Default())
-	r, err := sqluploads.New(sqluploads.Options{Dialect: dialect, Pool: pool, Storage: storageCfg, Logger: log})
+	r, err := sqluploads.New(sqluploads.Options{
+		Dialect: dialect, Pool: pool, Storage: storageCfg, Logger: log, LocalStorage: finalStorage,
+	})
 	if err != nil {
 		closePool()
 		return nil, nil, err
@@ -130,7 +133,8 @@ func newSQLUploads(
 }
 
 func configureUploads(
-	ctx context.Context, client *pgsqlclient.Client, prefix string, storageCfg host.StorageConfig, migrate bool,
+	ctx context.Context, client *pgsqlclient.Client, prefix string, storageCfg host.StorageConfig,
+	migrate bool, finalStorage host.Storage,
 ) (*uploads, error) {
 	if migrate {
 		sqlDB := stdlib.OpenDBFromPool(client.DB().Pool())
@@ -168,7 +172,7 @@ func configureUploads(
 	}
 	logger := host.NewSlogLogger(slog.Default())
 	runtime, err := host.NewOriginalRuntime(storageCfg, host.OriginalRuntimeDeps{
-		Database: client, Transaction: tx, Outbox: worker, Logger: logger,
+		Database: client, Transaction: tx, Outbox: worker, Logger: logger, Storage: finalStorage,
 	})
 	if err != nil {
 		return nil, err
