@@ -1,10 +1,11 @@
-package probe
+package probe //nolint:testpackage // The acceptance suite exercises the unexported example runtime.
 
 import (
 	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,8 +40,6 @@ import (
 	"go.laravel.com/web"
 )
 
-const fixtureSecret = "local Laravel attachment fixture only"
-
 func TestStandaloneLaravelTUS(t *testing.T) {
 	for _, hostDB := range []string{"postgres", "mysql", "sqlite"} {
 		t.Run(hostDB, func(t *testing.T) {
@@ -64,31 +63,13 @@ func TestStandaloneLaravelTUSOnS3(t *testing.T) {
 }
 
 func standaloneLaravelTUS(t *testing.T, hostDB, driver string, onS3 bool) {
+	t.Helper()
 	hostDSN := isolatedHostDB(t, hostDB)
 	root, key := t.TempDir(), crypt.GenerateKey(crypt.AES256CBC)
 	ctx := t.Context()
-	storageCfg := localStorage(root)
-	var primaryDisk config.Disk = config.LocalDisk{Root: root}
-	startBytes := 32
-	if onS3 {
-		endpoint := os.Getenv("LARAVEL_UPLOAD_TEST_S3_ENDPOINT")
-		addr, err := url.Parse(endpoint)
-		if err != nil || (addr.Scheme != "http" && addr.Scheme != "https") || addr.Hostname() != "127.0.0.1" {
-			t.Fatal("requires isolated loopback S3 fixture")
-		}
-		bucket, access, secret := os.Getenv("LARAVEL_UPLOAD_TEST_S3_BUCKET"), os.Getenv("LARAVEL_UPLOAD_TEST_S3_ACCESS_KEY"), os.Getenv("LARAVEL_UPLOAD_TEST_S3_SECRET_KEY")
-		if bucket == "" || access == "" || secret == "" {
-			t.Fatal("missing local S3 fixture fields")
-		}
-		tag := uuid.NewString()
-		storageCfg.Driver = host.StorageDriverS3
-		storageCfg.S3 = host.StorageS3Config{Endpoint: endpoint, Bucket: bucket, StagingBucket: bucket, Region: "us-east-1", AccessKey: access, SecretKey: secret, ForcePathStyle: true}
-		storageCfg.Public.Prefix = "media/v1/" + tag
-		storageCfg.Public.BaseURL = endpoint
-		storageCfg.Tus.StagingPrefix = "staging/v1/tus/" + tag
-		primaryDisk = config.S3Disk{Endpoint: endpoint, Bucket: bucket, Region: "us-east-1", PathStyle: true, Credentials: config.AWSCredentials{AccessKeyID: access, SecretAccessKey: secret}}
-		startBytes = 5 << 20
-	}
+	storageCfg, primaryDisk, startBytes := uploadStorageFixture(t, root, onS3)
+	password := uuid.NewString()
+
 	// One variant uses the package default, the other checks a nested project prefix.
 	prefix, mounted := "", "/uploads"
 	if driver == "database" {
@@ -110,59 +91,38 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string, onS3 bool) {
 	}
 	first, app, srv, closeHost := newHost(true)
 	defer func() { closeHost() }()
-	appCtx := app.Context(ctx)
-	wantDialect := map[string]db.Dialect{"postgres": db.Postgres, "mysql": db.MySQL, "sqlite": db.SQLite}[hostDB]
-	if got := db.From(appCtx).Dialect(); got != wantDialect {
-		t.Fatalf("Laravel database dialect: %v, want %v", got, wantDialect)
-	}
-	t.Logf("Laravel application DB and GoUploads share one %s database", hostDB)
-	// The same stateless registration can participate in migration collection even while serving.
-	m, err := laravel.Migrations(options(root, key, hostDSN, driver, primaryDisk, first))
-	if err != nil {
-		t.Fatal(err)
-	}
-	migrator := db.Migrator{DB: db.From(appCtx), Migrations: m}
-	if ran, err := migrator.Migrate(appCtx); err != nil || ran < 1 {
-		t.Fatalf("host migration: %d %v", ran, err)
-	}
-	if ran, err := migrator.Migrate(appCtx); err != nil || ran != 0 {
-		t.Fatalf("repeat host migration: %d %v", ran, err)
-	}
-	secret, err := hash.Make(appCtx, fixtureSecret)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, email := range []string{"owner@example.test", "other@example.test", "unmapped@example.test"} {
-		actorKey := host.NewUserID().String()
-		if email == "unmapped@example.test" {
-			actorKey = (host.UserID{}).String()
-		}
-		if err := model.Create(appCtx, &user{Email: email, Password: secret, UploadActor: actorKey}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	product := draft{OwnerID: 1, IsDraft: true}
-	if err := model.Create(appCtx, &product); err != nil {
-		t.Fatal(err)
-	}
+	hostOptions := options(root, key, hostDSN, driver, primaryDisk, first)
+	product := prepareDraft(t, app.Context(ctx), hostDB, password, hostOptions)
+
 	owner, other, guest := newClient(t), newClient(t), newClient(t)
-	owner.login(t, srv.URL, "owner@example.test")
-	other.login(t, srv.URL, "other@example.test")
+	owner.login(t, srv.URL, "owner@example.test", password)
+	other.login(t, srv.URL, "other@example.test", password)
 	guest.csrf(t, srv.URL)
-	data, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==")
-	metadata := encodeMetadata("filename", "product.png", "entity_type", string(draftObject), "entity_id", strconv.FormatInt(product.ID, 10),
-		"context", "draft-photo", "file_type", "image", "skip_resize", "true")
+
+	data, err := base64.StdEncoding.DecodeString(
+		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if onS3 {
 		data = append(data, make([]byte, (6<<20)-len(data))...)
 	}
-	wantOffset := strconv.Itoa(startBytes)
+	metadata := encodeMetadata([][2]string{
+		{"filename", "product.png"},
+		{"entity_type", string(draftObject)},
+		{"entity_id", strconv.FormatInt(product.ID, 10)},
+		{"context", "draft-photo"},
+		{"file_type", "image"},
+		{"skip_resize", "true"},
+	})
 	head := http.Header{"Upload-Length": {strconv.Itoa(len(data))}, "Upload-Metadata": {metadata}}
 	owner.call(t, srv.URL, "GET", mounted, nil, nil, 404)
 	owner.call(t, srv.URL, "POST", mounted+"/upload", nil, nil, 404)
 	owner.call(t, srv.URL, "OPTIONS", tusPath, nil, nil, 204)
 	guest.call(t, srv.URL, "POST", tusPath, head, nil, 401)
 	unmapped := newClient(t)
-	unmapped.login(t, srv.URL, "unmapped@example.test")
+	unmapped.login(t, srv.URL, "unmapped@example.test", password)
 	unmapped.call(t, srv.URL, "POST", tusPath, head, nil, 401)
 	other.call(t, srv.URL, "POST", tusPath, head, nil, 403)
 	badToken := owner
@@ -178,91 +138,32 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string, onS3 bool) {
 		return http.Header{"Content-Type": {"application/offset+octet-stream"}, "Upload-Offset": {strconv.Itoa(offset)}}
 	}
 	owner.call(t, srv.URL, "PATCH", upload, chunk(0), make([]byte, (8<<20)+1), 413)
-	if offset := owner.call(t, srv.URL, "HEAD", upload, nil, nil, 200).header.Get("Upload-Offset"); offset != "0" {
-		t.Fatalf("oversized chunk changed offset: %q", offset)
-	}
+	owner.requireUploadOffset(t, srv.URL, upload, 0)
 	owner.call(t, srv.URL, "PATCH", upload, chunk(0), data[:startBytes], 204)
+
 	closeHost()
-	adapter, app, srv, closeNext := newHost(true) // New runtime, same durable DB, disk and cookie key. No worker.
+	adapter, app, srv, closeNext := newHost(true) // Same durable DB, disk and cookie key. No worker.
 	closeHost = closeNext
 	other.call(t, srv.URL, "HEAD", upload, nil, nil, 403)
 	other.call(t, srv.URL, "PATCH", upload, chunk(startBytes), data[startBytes:], 403)
-	if err := model.Update(app.Context(ctx), &product, db.Values{"is_draft": false}); err != nil {
+	appCtx := app.Context(ctx)
+	if err := model.Update(appCtx, &product, db.Values{"is_draft": false}); err != nil {
 		t.Fatal(err)
 	}
 	owner.call(t, srv.URL, "HEAD", upload, nil, nil, 403)
-	if err := model.Update(app.Context(ctx), &product, db.Values{"is_draft": true}); err != nil {
+	if err := model.Update(appCtx, &product, db.Values{"is_draft": true}); err != nil {
 		t.Fatal(err)
 	}
-	if offset := owner.call(t, srv.URL, "HEAD", upload, nil, nil, 200).header.Get("Upload-Offset"); offset != wantOffset {
-		t.Fatalf("resume offset: %q", offset)
-	}
+	owner.requireUploadOffset(t, srv.URL, upload, startBytes)
 	if driver == "database" {
-		// Capture the actual signed-in cookie to prove the server rejects it after logout.
-		parsed, err := url.Parse(srv.URL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		old := newClient(t)
-		cookies := owner.http.Jar.Cookies(parsed)
-		if len(cookies) == 0 {
-			t.Fatal("no authenticated cookie to test")
-		}
-		old.http.Jar.SetCookies(parsed, cookies)
-		owner.call(t, srv.URL, "POST", "/logout", nil, nil, 204)
-		old.call(t, srv.URL, "HEAD", upload, nil, nil, 401)
-		owner.call(t, srv.URL, "HEAD", upload, nil, nil, 401)
-		owner = newClient(t)
-		owner.login(t, srv.URL, "owner@example.test")
-		if offset := owner.call(t, srv.URL, "HEAD", upload, nil, nil, 200).header.Get("Upload-Offset"); offset != wantOffset {
-			t.Fatalf("resume offset with a new session: %q", offset)
-		}
-		t.Log("server invalidated previous session; same account signed in anew and resumed from its prior offset with no second upload creation")
+		owner = renewOwnerSession(t, owner, srv.URL, upload, password, startBytes)
 	}
 	owner.call(t, srv.URL, "PATCH", upload, chunk(startBytes), data[startBytes:], 204)
-	other.call(t, srv.URL, "POST", upload+"/complete", nil, nil, 403)
-	res := owner.call(t, srv.URL, "POST", upload+"/complete", nil, nil, 202)
-	var accept struct{ File struct{ ID int64 } }
-	if err := json.Unmarshal(res.body, &accept); err != nil || accept.File.ID == 0 {
-		t.Fatalf("invalid receipt: %s (%v)", res.body, err)
-	}
-	appCtx = app.Context(ctx)
-	// Repeat the same completion while the worker is stopped: no duplicate file or job.
-	repeated := owner.call(t, srv.URL, "POST", upload+"/complete", nil, nil, 202)
-	var replay struct{ File struct{ ID int64 } }
-	if err := json.Unmarshal(repeated.body, &replay); err != nil || replay.File.ID != accept.File.ID {
-		t.Fatalf("completion replay changed file ID: %s (%v)", repeated.body, err)
-	}
+	fileID := completeUpload(t, owner, other, srv.URL, upload)
 	if onS3 {
-		// Expire the session while the queued file has not yet been finalized.
-		// Cleanup must retain the staging object already owned by the worker.
-		cutoff := time.Now().Add(48 * time.Hour)
-		cleaner, ok := adapter.store.(interface {
-			Cleanup(context.Context, time.Time) (int, error)
-		})
-		if !ok {
-			t.Fatal("S3 store has no cleanup")
-		}
-		if n, err := cleaner.Cleanup(ctx, cutoff); err != nil || n != 1 {
-			t.Fatalf("expire handed-off S3 session: %d (%v)", n, err)
-		}
+		expireHandedOffS3Upload(t, adapter.store)
 	}
-	nativeJobs, err := db.Table("jobs").Count(appCtx)
-	if err != nil || nativeJobs != 0 {
-		t.Fatalf("GoUploads touched Laravel queue: %d (%v)", nativeJobs, err)
-	}
-	jobsTable := "gouploads_jobs"
-	if hostDB == "postgres" {
-		jobsTable = "gouploads.jobs"
-	}
-	privateJobs, err := db.Table(jobsTable).Count(appCtx)
-	if err != nil || privateJobs != 1 {
-		t.Fatalf("expected one private finalization job: %d (%v)", privateJobs, err)
-	}
-	queued, err := adapter.files.GetByID(ctx, accept.File.ID)
-	if err != nil || queued.IsUploadCompleted() || queued.ObjectID.Int64() != product.ID || queued.GetData().Uploader.Status != host.FileUploadTaskStatusQueued {
-		t.Fatalf("expected durable queued file for draft %d: %#v (%v)", product.ID, queued, err)
-	}
+	requireQueuedUpload(t, appCtx, adapter, hostDB, fileID, product.ID)
 	photoPath := fmt.Sprintf("/drafts/%d/photo", product.ID)
 	owner.call(t, srv.URL, "GET", photoPath, nil, nil, 404)
 
@@ -270,36 +171,9 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string, onS3 bool) {
 	adapter, app, srv, closeNext = newHost(false) // Restart after enqueue; worker starts explicitly.
 	closeHost = closeNext
 	appCtx = app.Context(ctx)
-	workerCtx, stop := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() { done <- adapter.worker.Run(workerCtx) }()
-	defer func() {
-		stop()
-		select {
-		case err := <-done:
-			if err != nil && err != context.Canceled {
-				t.Error(err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Error("worker did not stop")
-		}
-	}()
-	deadline := time.Now().Add(10 * time.Second)
-	var keyOnDisk string
-	for time.Now().Before(deadline) {
-		f, err := adapter.files.GetByID(ctx, accept.File.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if f.IsUploadCompleted() {
-			keyOnDisk = f.GetData().Presets["main"].RelativePath
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !strings.HasPrefix(keyOnDisk, storageCfg.Public.Prefix+"/") {
-		t.Fatalf("no finalized private object: %q", keyOnDisk)
-	}
+	stopWorker := startUploadWorker(t, adapter)
+	defer stopWorker()
+	keyOnDisk := waitForFinalizedKey(t, adapter.files, fileID, storageCfg.Public.Prefix)
 	// The test host controls attachment and publication of the same row.
 	if err := model.Update(appCtx, &product, db.Values{"photo_key": keyOnDisk, "is_draft": false}); err != nil {
 		t.Fatal(err)
@@ -313,7 +187,8 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string, onS3 bool) {
 	if got := owner.call(t, srv.URL, "GET", photoPath, nil, nil, 200).body; !bytes.Equal(got, data) {
 		t.Fatal("file mismatch")
 	}
-	if got := owner.call(t, srv.URL, "GET", photoPath, http.Header{"Range": {"bytes=0-7"}}, nil, 206).body; !bytes.Equal(got, data[:8]) {
+	rangeHeader := http.Header{"Range": {"bytes=0-7"}}
+	if got := owner.call(t, srv.URL, "GET", photoPath, rangeHeader, nil, 206).body; !bytes.Equal(got, data[:8]) {
 		t.Fatal("file range mismatch")
 	}
 	if onS3 {
@@ -322,7 +197,201 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string, onS3 bool) {
 		}
 	}
 	owner.call(t, srv.URL, "POST", tusPath, head, nil, 403) // Former draft can no longer upload.
-	t.Log("session auth + CSRF; second actor denied; resumed at stored offset after restart; persisted queued job; real worker after restart; native Laravel private read/range; same ID after publish")
+	t.Log("resumed upload, finalized after restart, and verified private reads and publication")
+}
+
+func uploadStorageFixture(t *testing.T, root string, onS3 bool) (host.StorageConfig, config.Disk, int) {
+	t.Helper()
+	storageCfg := localStorage(root)
+	if !onS3 {
+		return storageCfg, config.LocalDisk{Root: root}, 32
+	}
+
+	endpoint := os.Getenv("LARAVEL_UPLOAD_TEST_S3_ENDPOINT")
+	addr, err := url.Parse(endpoint)
+	if err != nil || (addr.Scheme != "http" && addr.Scheme != "https") || addr.Hostname() != "127.0.0.1" {
+		t.Fatal("requires isolated loopback S3 fixture")
+	}
+	bucket := os.Getenv("LARAVEL_UPLOAD_TEST_S3_BUCKET")
+	access := os.Getenv("LARAVEL_UPLOAD_TEST_S3_ACCESS_KEY")
+	secret := os.Getenv("LARAVEL_UPLOAD_TEST_S3_SECRET_KEY")
+	if bucket == "" || access == "" || secret == "" {
+		t.Fatal("missing local S3 fixture fields")
+	}
+	tag := uuid.NewString()
+	storageCfg.Driver = host.StorageDriverS3
+	storageCfg.S3 = host.StorageS3Config{
+		Endpoint: endpoint, Bucket: bucket, StagingBucket: bucket, Region: "us-east-1",
+		AccessKey: access, SecretKey: secret, ForcePathStyle: true,
+	}
+	storageCfg.Public.Prefix = "media/v1/" + tag
+	storageCfg.Public.BaseURL = endpoint
+	storageCfg.Tus.StagingPrefix = "staging/v1/tus/" + tag
+	disk := config.S3Disk{
+		Endpoint: endpoint, Bucket: bucket, Region: "us-east-1", PathStyle: true,
+		Credentials: config.AWSCredentials{AccessKeyID: access, SecretAccessKey: secret},
+	}
+	return storageCfg, disk, 5 << 20
+}
+
+func prepareDraft(t *testing.T, appCtx context.Context, hostDB, password string, opts laravel.Options) draft {
+	t.Helper()
+	wantDialect := map[string]db.Dialect{"postgres": db.Postgres, "mysql": db.MySQL, "sqlite": db.SQLite}[hostDB]
+	if got := db.From(appCtx).Dialect(); got != wantDialect {
+		t.Fatalf("Laravel database dialect: %v, want %v", got, wantDialect)
+	}
+	t.Logf("Laravel application DB and GoUploads share one %s database", hostDB)
+	// The same stateless registration can participate in migration collection even while serving.
+	m, err := laravel.Migrations(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrator := db.Migrator{DB: db.From(appCtx), Migrations: m}
+	if ran, err := migrator.Migrate(appCtx); err != nil || ran < 1 {
+		t.Fatalf("host migration: %d %v", ran, err)
+	}
+	if ran, err := migrator.Migrate(appCtx); err != nil || ran != 0 {
+		t.Fatalf("repeat host migration: %d %v", ran, err)
+	}
+	hashed, err := hash.Make(appCtx, password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, email := range []string{"owner@example.test", "other@example.test", "unmapped@example.test"} {
+		actorKey := host.NewUserID().String()
+		if email == "unmapped@example.test" {
+			actorKey = (host.UserID{}).String()
+		}
+		if err := model.Create(appCtx, &user{Email: email, Password: hashed, UploadActor: actorKey}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	product := draft{OwnerID: 1, IsDraft: true}
+	if err := model.Create(appCtx, &product); err != nil {
+		t.Fatal(err)
+	}
+	return product
+}
+
+func renewOwnerSession(t *testing.T, owner client, base, upload, password string, offset int) client {
+	t.Helper()
+	// Capture the actual signed-in cookie to prove the server rejects it after logout.
+	parsed, err := url.Parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := newClient(t)
+	cookies := owner.http.Jar.Cookies(parsed)
+	if len(cookies) == 0 {
+		t.Fatal("no authenticated cookie to test")
+	}
+	old.http.Jar.SetCookies(parsed, cookies)
+	owner.call(t, base, "POST", "/logout", nil, nil, 204)
+	old.call(t, base, "HEAD", upload, nil, nil, 401)
+	owner.call(t, base, "HEAD", upload, nil, nil, 401)
+	owner = newClient(t)
+	owner.login(t, base, "owner@example.test", password)
+	owner.requireUploadOffset(t, base, upload, offset)
+	t.Log("server invalidated the previous session and the same account resumed from its prior offset")
+	return owner
+}
+
+func completeUpload(t *testing.T, owner, other client, base, upload string) int64 {
+	t.Helper()
+	type receipt struct {
+		File struct {
+			ID int64 `json:"id"`
+		} `json:"file"`
+	}
+	other.call(t, base, "POST", upload+"/complete", nil, nil, 403)
+	res := owner.call(t, base, "POST", upload+"/complete", nil, nil, 202)
+	var accept receipt
+	if err := json.Unmarshal(res.body, &accept); err != nil || accept.File.ID == 0 {
+		t.Fatalf("invalid receipt: %s (%v)", res.body, err)
+	}
+
+	// Repeat the same completion while the worker is stopped: no duplicate file or job.
+	repeated := owner.call(t, base, "POST", upload+"/complete", nil, nil, 202)
+	var replay receipt
+	if err := json.Unmarshal(repeated.body, &replay); err != nil || replay.File.ID != accept.File.ID {
+		t.Fatalf("completion replay changed file ID: %s (%v)", repeated.body, err)
+	}
+	return accept.File.ID
+}
+
+func expireHandedOffS3Upload(t *testing.T, store host.TusStore) {
+	t.Helper()
+	// Cleanup must retain the staging object already owned by the worker.
+	cleaner, ok := store.(interface {
+		Cleanup(ctx context.Context, cutoff time.Time) (int, error)
+	})
+	if !ok {
+		t.Fatal("S3 store has no cleanup")
+	}
+	cutoff := time.Now().Add(48 * time.Hour)
+	if n, err := cleaner.Cleanup(t.Context(), cutoff); err != nil || n != 1 {
+		t.Fatalf("expire handed-off S3 session: %d (%v)", n, err)
+	}
+}
+
+func requireQueuedUpload(t *testing.T, appCtx context.Context, adapter *uploads, hostDB string, fileID, draftID int64) {
+	t.Helper()
+	nativeJobs, err := db.Table("jobs").Count(appCtx)
+	if err != nil || nativeJobs != 0 {
+		t.Fatalf("GoUploads touched Laravel queue: %d (%v)", nativeJobs, err)
+	}
+	jobsTable := "gouploads_jobs"
+	if hostDB == "postgres" {
+		jobsTable = "gouploads.jobs"
+	}
+	privateJobs, err := db.Table(jobsTable).Count(appCtx)
+	if err != nil || privateJobs != 1 {
+		t.Fatalf("expected one private finalization job: %d (%v)", privateJobs, err)
+	}
+	queued, err := adapter.files.GetByID(appCtx, fileID)
+	if err != nil || queued.IsUploadCompleted() || queued.ObjectID.Int64() != draftID ||
+		queued.GetData().Uploader.Status != host.FileUploadTaskStatusQueued {
+		t.Fatalf("expected durable queued file for draft %d: %#v (%v)", draftID, queued, err)
+	}
+}
+
+func startUploadWorker(t *testing.T, adapter *uploads) func() {
+	t.Helper()
+	workerCtx, stop := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- adapter.worker.Run(workerCtx) }()
+	return func() {
+		stop()
+		select {
+		case err := <-done:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("worker did not stop")
+		}
+	}
+}
+
+func waitForFinalizedKey(t *testing.T, files host.FileRepository, fileID int64, prefix string) string {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	var keyOnDisk string
+	for time.Now().Before(deadline) {
+		f, err := files.GetByID(t.Context(), fileID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.IsUploadCompleted() {
+			keyOnDisk = f.GetData().Presets["main"].RelativePath
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.HasPrefix(keyOnDisk, prefix+"/") {
+		t.Fatalf("no finalized private object: %q", keyOnDisk)
+	}
+	return keyOnDisk
 }
 
 func options(root, key, dsn, driver string, primaryDisk config.Disk, u *uploads) laravel.Options {
@@ -331,29 +400,35 @@ func options(root, key, dsn, driver string, primaryDisk config.Disk, u *uploads)
 		packages = append(packages, u.tus)
 	}
 	return laravel.Options{
-		Env: config.NewEnv(map[string]string{"APP_ENV": "testing", "APP_KEY": key, "APP_BASE_PATH": root, "APP_URL": "http://127.0.0.1",
-			"DATABASE_URL": dsn, "SESSION_DRIVER": driver}),
+		Env: config.NewEnv(map[string]string{
+			"APP_ENV": "testing", "APP_KEY": key, "APP_BASE_PATH": root, "APP_URL": "http://127.0.0.1",
+			"DATABASE_URL": dsn, "SESSION_DRIVER": driver,
+		}),
 		Drivers: []db.Driver{postgres.Driver, mysql.Driver, sqlite.Driver}, Packages: packages,
 		Configure: func(c *config.Config, _ *config.Env) {
 			c.Filesystems = config.Filesystems{Default: "local", Disks: map[string]config.Disk{"local": primaryDisk}}
 		},
-		Migrations: []db.Migration{{Name: "create_laravel_queue_tables", Run: queue.CreateTables}, {Name: "create_sessions_table", Run: session.CreateTable}, {Name: "create_probe_tables", Run: func(ctx context.Context) error {
-			if err := schema.Create(ctx, "users", func(b *schema.Blueprint) {
-				b.ID()
-				b.String("email")
-				b.String("password")
-				b.String("remember_token").Nullable()
-				b.String("upload_actor").Unique()
-			}); err != nil {
-				return err
-			}
-			return schema.Create(ctx, "drafts", func(b *schema.Blueprint) {
-				b.ID()
-				b.BigInteger("owner_id")
-				b.Boolean("is_draft")
-				b.String("photo_key")
-			})
-		}}},
+		Migrations: []db.Migration{
+			{Name: "create_laravel_queue_tables", Run: queue.CreateTables},
+			{Name: "create_sessions_table", Run: session.CreateTable},
+			{Name: "create_probe_tables", Run: func(ctx context.Context) error {
+				if err := schema.Create(ctx, "users", func(b *schema.Blueprint) {
+					b.ID()
+					b.String("email")
+					b.String("password")
+					b.String("remember_token").Nullable()
+					b.String("upload_actor").Unique()
+				}); err != nil {
+					return err
+				}
+				return schema.Create(ctx, "drafts", func(b *schema.Blueprint) {
+					b.ID()
+					b.BigInteger("owner_id")
+					b.Boolean("is_draft")
+					b.String("photo_key")
+				})
+			}},
+		},
 		Middleware: func(m *laravel.Middleware, _ *config.Config) { m.Web.Append(auth.Session[user]{}) },
 		Routes: laravel.Routes{Web: func(r *routing.Router, _ *config.Config) {
 			r.Get("/csrf", func(req *web.Request) *web.Response { return web.Text(req.Session().Token()) })
@@ -391,22 +466,35 @@ type response struct {
 }
 
 func newClient(t *testing.T) client {
+	t.Helper()
 	j, err := cookiejar.New(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return client{http: &http.Client{Jar: j, Timeout: 10 * time.Second}}
 }
+
 func (c *client) csrf(t *testing.T, base string) {
 	t.Helper()
 	c.token = string(c.call(t, base, "GET", "/csrf", nil, nil, 200).body)
 }
-func (c *client) login(t *testing.T, base, id string) {
+
+func (c *client) login(t *testing.T, base, id, password string) {
 	t.Helper()
 	c.csrf(t, base)
-	c.call(t, base, "POST", "/login", http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}, []byte(url.Values{"email": {id}, "password": {fixtureSecret}}.Encode()), 204)
+	header := http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}
+	form := url.Values{"email": {id}, "password": {password}}
+	c.call(t, base, "POST", "/login", header, []byte(form.Encode()), 204)
 	c.csrf(t, base)
 }
+
+func (c client) requireUploadOffset(t *testing.T, base, upload string, want int) {
+	t.Helper()
+	if got := c.call(t, base, "HEAD", upload, nil, nil, 200).header.Get("Upload-Offset"); got != strconv.Itoa(want) {
+		t.Fatalf("upload offset: got %q, want %d", got, want)
+	}
+}
+
 func (c client) call(t *testing.T, base, method, path string, header http.Header, raw []byte, want int) response {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), method, base+path, bytes.NewReader(raw))
@@ -435,13 +523,15 @@ func (c client) call(t *testing.T, base, method, path string, header http.Header
 	}
 	return response{res.Header, body}
 }
-func encodeMetadata(values ...string) string {
-	parts := make([]string, 0, len(values)/2)
-	for i := 0; i < len(values); i += 2 {
-		parts = append(parts, values[i]+" "+base64.StdEncoding.EncodeToString([]byte(values[i+1])))
+
+func encodeMetadata(fields [][2]string) string {
+	parts := make([]string, 0, len(fields))
+	for _, field := range fields {
+		parts = append(parts, field[0]+" "+base64.StdEncoding.EncodeToString([]byte(field[1])))
 	}
 	return strings.Join(parts, ",")
 }
+
 func isolatedHostDB(t *testing.T, driver string) string {
 	t.Helper()
 	switch driver {

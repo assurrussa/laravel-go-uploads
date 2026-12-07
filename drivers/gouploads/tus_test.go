@@ -1,4 +1,4 @@
-package gouploads
+package gouploads //nolint:testpackage // The test calls the unexported validPrefix function.
 
 import (
 	"context"
@@ -14,7 +14,11 @@ func TestTUSPrefix(t *testing.T) {
 			t.Errorf("valid literal prefix rejected: %q", prefix)
 		}
 	}
-	for _, prefix := range []string{"/", "uploads", "/uploads/", "/assets//uploads", "/a/../uploads", "/a/./uploads", "/a/{id}", "/a%2Fb", "/a?q=b", "/a#b", "/a b"} {
+	invalidPrefixes := []string{
+		"/", "uploads", "/uploads/", "/assets//uploads", "/a/../uploads", "/a/./uploads",
+		"/a/{id}", "/a%2Fb", "/a?q=b", "/a#b", "/a b",
+	}
+	for _, prefix := range invalidPrefixes {
 		if _, err := NewTUS(nil, TUSOptions{Prefix: prefix}); err == nil || errors.Is(err, host.ErrNilUploadHandler) {
 			t.Errorf("invalid prefix %q did not fail before handler configuration: %v", prefix, err)
 		}
@@ -34,7 +38,7 @@ func TestInvalidTUSConfiguration(t *testing.T) {
 }
 
 func TestSessionActorWithoutLaravelGuard(t *testing.T) {
-	build := SessionActor(func(_ context.Context, user *struct{}) (host.UploadContext, error) {
+	build := SessionActor(func(context.Context, *struct{}) (host.UploadContext, error) {
 		t.Fatal("must not resolve an unauthenticated actor")
 		return host.UploadContext{}, nil
 	})

@@ -9,14 +9,11 @@ import (
 	"time"
 
 	gologger "github.com/assurrussa/gologger"
-	laraveluploads "github.com/assurrussa/laravel-go-uploads/drivers/gouploads"
-
 	"github.com/assurrussa/gouploads/backends/sqluploads"
 	"github.com/assurrussa/gouploads/host"
 	outboxmigrations "github.com/assurrussa/outbox/backends/pgsql/migrations"
 	"github.com/assurrussa/outbox/backends/pgsql/repositories/jobsfailedrepo"
 	"github.com/assurrussa/outbox/backends/pgsql/repositories/jobsrepo"
-	pgstorage "github.com/assurrussa/outbox/backends/pgsql/storage"
 	"github.com/assurrussa/outbox/backends/pgsql/storage/pgsqlclient"
 	"github.com/assurrussa/outbox/backends/pgsql/storage/pgsqlinit"
 	"github.com/assurrussa/outbox/backends/pgsql/storage/transaction"
@@ -32,6 +29,8 @@ import (
 	"go.laravel.com/model"
 	"go.laravel.com/storage"
 	"go.laravel.com/web"
+
+	laraveluploads "github.com/assurrussa/laravel-go-uploads/drivers/gouploads"
 )
 
 const draftObject = host.ObjectType("laravel_draft_photo")
@@ -55,39 +54,11 @@ type uploads struct {
 	tus    *laraveluploads.TUS
 }
 
-func newUploads(ctx context.Context, dialect, dsn, prefix string, storageCfg host.StorageConfig, migrate bool) (*uploads, func(), error) {
+func newUploads(
+	ctx context.Context, dialect, dsn, prefix string, storageCfg host.StorageConfig, migrate bool,
+) (*uploads, func(), error) {
 	if dialect != "postgres" {
-		driver := sqlite.Driver
-		if dialect == "mysql" {
-			driver = mysql.Driver
-		}
-		pool, _, err := driver.Open(db.Config{URL: dsn})
-		if err != nil {
-			return nil, nil, err
-		}
-		closePool := func() { _ = pool.Close() }
-		if migrate {
-			if err := sqluploads.Migrate(ctx, dialect, pool); err != nil {
-				closePool()
-				return nil, nil, err
-			}
-			if err := sqluploads.Migrate(ctx, dialect, pool); err != nil {
-				closePool()
-				return nil, nil, err
-			}
-		}
-		log := host.NewSlogLogger(slog.Default())
-		r, err := sqluploads.New(sqluploads.Options{Dialect: dialect, Pool: pool, Storage: storageCfg, Logger: log})
-		if err != nil {
-			closePool()
-			return nil, nil, err
-		}
-		result, err := mountUploads(r.Uploader, r.Files, r.TusStore, r.Worker, log, prefix)
-		if err != nil {
-			closePool()
-			return nil, nil, err
-		}
-		return result, closePool, nil
+		return newSQLUploads(ctx, dialect, dsn, prefix, storageCfg, migrate)
 	}
 	// Older PostgreSQL installations retain the same migrations and tables.
 	// This example places the unchanged runtime in an isolated schema in the same
@@ -123,9 +94,46 @@ func newUploads(ctx context.Context, dialect, dsn, prefix string, storageCfg hos
 	return result, closePool, nil
 }
 
-func configureUploads(ctx context.Context, client *pgsqlclient.Client, prefix string, storageCfg host.StorageConfig, migrate bool) (*uploads, error) {
+func newSQLUploads(
+	ctx context.Context, dialect, dsn, prefix string, storageCfg host.StorageConfig, migrate bool,
+) (*uploads, func(), error) {
+	driver := sqlite.Driver
+	if dialect == "mysql" {
+		driver = mysql.Driver
+	}
+	pool, _, err := driver.Open(db.Config{URL: dsn})
+	if err != nil {
+		return nil, nil, err
+	}
+	closePool := func() { _ = pool.Close() }
 	if migrate {
-		sqlDB := stdlib.OpenDBFromPool(client.DB().(pgstorage.DBPgxEnginePool).Pool())
+		// Run migrations twice to exercise idempotency in the example.
+		for range 2 {
+			if err := sqluploads.Migrate(ctx, dialect, pool); err != nil {
+				closePool()
+				return nil, nil, err
+			}
+		}
+	}
+	log := host.NewSlogLogger(slog.Default())
+	r, err := sqluploads.New(sqluploads.Options{Dialect: dialect, Pool: pool, Storage: storageCfg, Logger: log})
+	if err != nil {
+		closePool()
+		return nil, nil, err
+	}
+	result, err := mountUploads(r.Uploader, r.Files, r.TusStore, r.Worker, log, prefix)
+	if err != nil {
+		closePool()
+		return nil, nil, err
+	}
+	return result, closePool, nil
+}
+
+func configureUploads(
+	ctx context.Context, client *pgsqlclient.Client, prefix string, storageCfg host.StorageConfig, migrate bool,
+) (*uploads, error) {
+	if migrate {
+		sqlDB := stdlib.OpenDBFromPool(client.DB().Pool())
 		defer sqlDB.Close()
 		files, err := host.MigrationsFS()
 		if err != nil {
@@ -156,7 +164,9 @@ func configureUploads(ctx context.Context, client *pgsqlclient.Client, prefix st
 		return nil, err
 	}
 	logger := host.NewSlogLogger(slog.Default())
-	runtime, err := host.NewOriginalRuntime(storageCfg, host.OriginalRuntimeDeps{Database: client, Transaction: tx, Outbox: worker, Logger: logger})
+	runtime, err := host.NewOriginalRuntime(storageCfg, host.OriginalRuntimeDeps{
+		Database: client, Transaction: tx, Outbox: worker, Logger: logger,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -167,10 +177,17 @@ func configureUploads(ctx context.Context, client *pgsqlclient.Client, prefix st
 }
 
 func localStorage(root string) host.StorageConfig {
-	return host.StorageConfig{Driver: host.StorageDriverLocal, Local: host.StorageLocalConfig{Root: root}, Public: host.StoragePublicConfig{Prefix: "media/v1"}}
+	return host.StorageConfig{
+		Driver: host.StorageDriverLocal,
+		Local:  host.StorageLocalConfig{Root: root},
+		Public: host.StoragePublicConfig{Prefix: "media/v1"},
+	}
 }
 
-func mountUploads(uploader *host.UploadService, files host.FileRepository, store host.TusStore, worker *outbox.Service, logger gologger.Logger, prefix string) (*uploads, error) {
+func mountUploads(
+	uploader *host.UploadService, files host.FileRepository, store host.TusStore,
+	worker *outbox.Service, logger gologger.Logger, prefix string,
+) (*uploads, error) {
 	handler := host.NewUploadHandlerWithPolicy(uploader, files, store, logger,
 		laraveluploads.SessionActor(func(_ context.Context, u *user) (host.UploadContext, error) {
 			var actor host.UserID
@@ -203,8 +220,11 @@ type imageStrategy struct{}
 
 func (imageStrategy) CanUpload(context.Context, host.UploadContext) error { return nil }
 func (imageStrategy) GetConfig(context.Context, host.UploadContext) *host.FileUploadConfig {
-	return &host.FileUploadConfig{MaxFileSize: 7 << 20, AllowedExtensions: []string{".png"}, AllowedMimeTypes: map[string][]string{".png": {"image/png"}}}
+	return &host.FileUploadConfig{
+		MaxFileSize: 7 << 20, AllowedExtensions: []string{".png"}, AllowedMimeTypes: map[string][]string{".png": {"image/png"}},
+	}
 }
+
 func (imageStrategy) GetAfterJobs(context.Context, host.UploadContext) ([]host.FileEventAfterJob, error) {
 	return nil, nil
 }
