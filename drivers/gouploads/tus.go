@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path"
 	"strings"
 
@@ -53,6 +54,9 @@ func NewTUS(handler *host.UploadHandler, opts TUSOptions) (*TUS, error) {
 	if limit == 0 {
 		limit = host.DefaultBodyLimit
 	}
+	if int64(limit) == math.MaxInt64 {
+		return nil, errors.New("laraveluploads: TUS body limit leaves no room for the overflow check")
+	}
 	transport, err := host.NewStandardUploadHandler(handler, prefix, host.StandardUploadHandlerConfig{BodyLimit: limit})
 	if err != nil {
 		return nil, fmt.Errorf("laraveluploads: configure TUS: %w", err)
@@ -72,7 +76,9 @@ func (p *TUS) Register(r *laravel.Registrar) error {
 			"OPTIONS " + base, "POST " + base, "HEAD " + base + "/{id}",
 			"PATCH " + base + "/{id}", "POST " + base + "/{id}/complete",
 		} {
-			rt.Handle(pattern, p.handler).Limits(web.Limits{Body: int64(p.bodyLimit)})
+			// The transport reads one extra byte to detect an oversized
+			// chunked body and return 413. Let that byte reach it.
+			rt.Handle(pattern, p.handler).Limits(web.Limits{Body: int64(p.bodyLimit) + 1})
 		}
 	})
 	return nil

@@ -137,9 +137,11 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string, onS3 bool) {
 	chunk := func(offset int) http.Header {
 		return http.Header{"Content-Type": {"application/offset+octet-stream"}, "Upload-Offset": {strconv.Itoa(offset)}}
 	}
-	owner.call(t, srv.URL, "PATCH", upload, chunk(0), make([]byte, (8<<20)+1), 413)
+	oversize := make([]byte, (8<<20)+1)
+	owner.call(t, srv.URL, "PATCH", upload, chunk(0), oversize, 413)
+	owner.callReader(t, srv.URL, "PATCH", upload, chunk(0), &streamBody{bytes.NewReader(oversize)}, 413)
 	owner.requireUploadOffset(t, srv.URL, upload, 0)
-	owner.call(t, srv.URL, "PATCH", upload, chunk(0), data[:startBytes], 204)
+	owner.callReader(t, srv.URL, "PATCH", upload, chunk(0), &streamBody{bytes.NewReader(data[:startBytes])}, 204)
 
 	closeHost()
 	adapter, app, srv, closeNext := newHost(true) // Same durable DB, disk and cookie key. No worker.
@@ -460,6 +462,10 @@ type client struct {
 	http  *http.Client
 	token string
 }
+
+// streamBody hides the concrete reader length from net/http.
+type streamBody struct{ io.Reader }
+
 type response struct {
 	header http.Header
 	body   []byte
@@ -497,7 +503,12 @@ func (c client) requireUploadOffset(t *testing.T, base, upload string, want int)
 
 func (c client) call(t *testing.T, base, method, path string, header http.Header, raw []byte, want int) response {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), method, base+path, bytes.NewReader(raw))
+	return c.callReader(t, base, method, path, header, bytes.NewReader(raw), want)
+}
+
+func (c client) callReader(t *testing.T, base, method, path string, header http.Header, bodyReader io.Reader, want int) response {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, base+path, bodyReader)
 	if err != nil {
 		t.Fatal(err)
 	}

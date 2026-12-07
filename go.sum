@@ -10,10 +10,10 @@ github.com/assurrussa/godi v0.11.1 h1:ac/uoKntM+iOqBIV3uYIEwj+f7mKNOKZFmFfGXDOb8
 github.com/assurrussa/godi v0.11.1/go.mod h1:vwvJ7dQXzc9cyeRNMV1htWPReUkgbm7Na8HjjS4JB6Y=
 github.com/assurrussa/gologger v0.1.0 h1:jo5VXaznPUReNXEruMrNOEfIbRLUctjfeRdElocU4F8=
 github.com/assurrussa/gologger v0.1.0/go.mod h1:/F/8c0qo2pd755T/YJ7A1hkCmbp/abM2747bsMta6ec=
-github.com/assurrussa/gouploads v0.15.3-0.20261207152335-9aa98710ef4d h1:545E14ZzwCDf/7j0Y0d1ieUnO5w26oaDWDT1IzBVmV4=
-github.com/assurrussa/gouploads v0.15.3-0.20261207152335-9aa98710ef4d/go.mod h1:qcfbc/L3LcqDpQ3btp0+nn07C3sOwIo27yDmTyPVtkw=
-github.com/assurrussa/gouploads/backends v0.0.0-20261207152438-2de07ae8a3b1 h1:sPO3e2kweTkNr4V7X7vtP4jLXZX1tbwRaFle85f64TY=
-github.com/assurrussa/gouploads/backends v0.0.0-20261207152438-2de07ae8a3b1/go.mod h1:q1BXeX/qlUaE2/7AoivH7H1l9UL0rEO9CstLcpoJ8Cc=
+github.com/assurrussa/gouploads v0.15.3-0.20261207191130-8ba4be6dbac9 h1:Jyn22oU64ACjIESuY5fFkuYOR1eXKAIthIJkKd1nzXE=
+github.com/assurrussa/gouploads v0.15.3-0.20261207191130-8ba4be6dbac9/go.mod h1:qcfbc/L3LcqDpQ3btp0+nn07C3sOwIo27yDmTyPVtkw=
+github.com/assurrussa/gouploads/backends v0.0.0-20261207191130-8ba4be6dbac9 h1:IBBpszHaZLCY/JuF3FAMf8xt10es583xXF5gfzxukZ0=
+github.com/assurrussa/gouploads/backends v0.0.0-20261207191130-8ba4be6dbac9/go.mod h1:t/GxZGJsntAlzWJT/iJnXXym485nUQg4SIcKaTsnIZc=
 github.com/assurrussa/outbox v0.17.0 h1:dDptnwDBs+G501MeWZOnpB8HvbvCvZgPWsOi/DiLZL0=
 github.com/assurrussa/outbox v0.17.0/go.mod h1:fzNmhtaNHltUtnUsj5KMQPNlnEB9tY/Z5MfsxJYvBgg=
 github.com/assurrussa/outbox/backends/mysql v0.17.0 h1:xiF9E78jr7R/kG69a4pl3zVKENafXfV1inwvvBAP1rg=
