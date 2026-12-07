@@ -3,9 +3,12 @@ module github.com/assurrussa/laravel-go-uploads
 go 1.27.4
 
 require (
-	github.com/assurrussa/gouploads v0.15.2
-	github.com/assurrussa/outbox v0.12.0
-	github.com/assurrussa/outbox/backends/pgsql v0.12.0
+	github.com/assurrussa/gologger v0.1.0
+	github.com/assurrussa/gouploads v0.15.3-0.20261207152335-9aa98710ef4d
+	github.com/assurrussa/gouploads/backends v0.0.0-20261207152438-2de07ae8a3b1
+	github.com/assurrussa/outbox v0.17.0
+	github.com/assurrussa/outbox/backends/pgsql v0.17.0
+	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.12.0
 	github.com/pressly/goose/v3 v3.27.1
 	go.laravel.com v0.2.0
@@ -16,7 +19,8 @@ require (
 	github.com/Masterminds/squirrel v1.5.4 // indirect
 	github.com/assurrussa/gocache v0.2.1 // indirect
 	github.com/assurrussa/godi v0.11.1 // indirect
-	github.com/assurrussa/gologger v0.1.0 // indirect
+	github.com/assurrussa/outbox/backends/mysql v0.17.0 // indirect
+	github.com/assurrussa/outbox/backends/sqlite v0.17.0 // indirect
 	github.com/aws/aws-sdk-go-v2 v1.41.11 // indirect
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.12 // indirect
 	github.com/aws/aws-sdk-go-v2/credentials v1.19.21 // indirect
@@ -46,7 +50,6 @@ require (
 	github.com/gofiber/fiber/v3 v3.5.0 // indirect
 	github.com/gofiber/schema v1.8.3 // indirect
 	github.com/gofiber/utils/v2 v2.5.3 // indirect
-	github.com/google/uuid v1.6.0 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.30.0 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect

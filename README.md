@@ -1,8 +1,9 @@
 # Laravel Go Uploads
 
 File uploads for Laravel Go. The first driver, [GoUploads](drivers/gouploads),
-mounts resumable TUS uploads. It uses Laravel Go v0.2.0 and GoUploads v0.15.2,
-with no dependency on Flint. This repository does not yet have a tagged release.
+mounts resumable TUS uploads. It uses Laravel Go v0.2.0 and separate,
+pinned GoUploads core and SQL-backend modules, with no dependency on Flint.
+This repository does not yet have a tagged release.
 
 ## Connect to an existing host
 
@@ -43,42 +44,52 @@ the file and its job in the same transaction. Draft creation, publishing and
 private file delivery are owned by the application. The demo's test-only
 login is not a production endpoint.
 
-## Database boundaries
+## One database for Laravel Go and GoUploads
 
-| Storage | Where it lives |
+| Laravel database | GoUploads data and worker |
 | --- | --- |
-| Laravel app models and database sessions | PostgreSQL, MySQL or SQLite |
-| GoUploads TUS state, metadata and transactional Outbox | PostgreSQL, independent of the Laravel application database |
-| File bytes | GoUploads storage; the example uses a private local disk |
+| PostgreSQL | The existing GoUploads PostgreSQL runtime. For a fresh Laravel deployment, the example uses a separate `gouploads` schema in the same database. |
+| MySQL 8.4 | Optional `github.com/assurrussa/gouploads/backends/sqluploads`; namespaced tables in the same database. |
+| File-backed SQLite | Same optional backend and namespaced tables; enable WAL and a nonzero busy timeout. |
 
-Outbox itself has MySQL, SQLite and PostgreSQL backends. The existing
-GoUploads runtime uses PostgreSQL for its own storage and transaction boundary.
-Changing the Laravel database or choosing another Outbox backend elsewhere in
-the app does not switch the GoUploads backend.
+For MySQL or SQLite, take the host's writer pool (`db.From(ctx).Pool()`).
+Run `sqluploads.Migrate(ctx, dialect, pool)` from the deployment's migration step;
+then construct `sqluploads.New(sqluploads.Options{Dialect: dialect, Pool: pool,
+Storage: storage})`. The runtime prepares GoUploads and its Outbox but does not
+start the worker automatically. Use the returned uploader, file repository, and
+TUS store to build the handler above; start `Worker.Run` in its own lifecycle.
+This does not join existing Eloquent transactions. Do not run migrations or
+open a second storage runtime per request.
+
+Use the existing PostgreSQL API for installed PostgreSQL backends. This change
+does not migrate existing data to a new schema, change the core version of
+Outbox, or replace Laravel's own queue. Application users still choose their
+own policy for creating and publishing drafts.
 
 ## Acceptance example
 
-`examples/laravel-draft` uses a real loopback HTTP server and the genuine
-Outbox worker. Each test creates and drops only its own disposable databases,
-with distinct databases even when Laravel and GoUploads both use PostgreSQL.
-SQLite uses a file so it survives a runtime restart. Use Go 1.27.4 with isolated
-PostgreSQL and MySQL roles permitted to create and drop fixture databases.
-Do not point the tests at a production database.
+`examples/laravel-draft` uses a real loopback HTTP server and Outbox worker.
+Each case creates and drops only its own disposable database. Laravel models,
+sessions, and GoUploads run on the **same engine and database** per test.
+For local uploads, SQLite uses a file so it survives a runtime restart.
+Never point these commands at a production database.
 
 ```sh
 export LARAVEL_UPLOAD_TEST_POSTGRES='postgres://test:test@127.0.0.1:5432/postgres?sslmode=disable'
 export LARAVEL_UPLOAD_TEST_MYSQL='mysql://test:test@127.0.0.1:3306/mysql'
 export LARAVEL_UPLOAD_TEST_REQUIRE_ALL=1
 go test -v -count=1 ./...
-go test -v -count=1 -modfile=outbox17.mod ./...
 ```
 
-Both dependency graphs exercise each Laravel database with cookie and
-database-backed sessions. In the database-session variant Laravel invalidates
-a live session and rejects its old cookie. A fresh login as the same user
-resumes the same upload URL from the stored offset; another account or an
-owner who no longer has draft access cannot resume. After enqueue and runtime
-rebuild the real Outbox worker finalizes the upload. Laravel serves the
-authorized file, including byte ranges, and publication keeps the same row ID
-and attachment key. This does not assert S3, browser-side retries, clustered
-deployment or an in-place Outbox upgrade.
+For S3 coverage, also set `LARAVEL_UPLOAD_TEST_S3_ENDPOINT` (a loopback
+endpoint), `LARAVEL_UPLOAD_TEST_S3_BUCKET`, `LARAVEL_UPLOAD_TEST_S3_ACCESS_KEY`,
+`LARAVEL_UPLOAD_TEST_S3_SECRET_KEY`, and `LARAVEL_UPLOAD_TEST_REQUIRE_S3=1` for
+a disposable private S3-compatible fixture.
+
+The matrix covers native login and CSRF, current draft permissions, resumed
+uploads on a new session and runtime, repeated finalization, distinct native
+Laravel jobs, a real worker, and authorized private range reads. On S3,
+cleanup runs before the worker and must preserve the staging object after
+handoff. MySQL and SQLite also exercise concurrent completion and atomic
+rollback. The example does not promise browser-managed retries, an existing
+database migration, distributed SQLite, or production AWS acceptance.

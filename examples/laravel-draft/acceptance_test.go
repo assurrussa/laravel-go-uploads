@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/assurrussa/gouploads/host"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	laravel "go.laravel.com"
 	"go.laravel.com/auth"
@@ -30,9 +31,11 @@ import (
 	"go.laravel.com/db/sqlite"
 	"go.laravel.com/hash"
 	"go.laravel.com/model"
+	"go.laravel.com/queue"
 	"go.laravel.com/routing"
 	"go.laravel.com/schema"
 	"go.laravel.com/session"
+	"go.laravel.com/storage"
 	"go.laravel.com/web"
 )
 
@@ -42,17 +45,50 @@ func TestStandaloneLaravelTUS(t *testing.T) {
 	for _, hostDB := range []string{"postgres", "mysql", "sqlite"} {
 		t.Run(hostDB, func(t *testing.T) {
 			for _, sessions := range []string{"cookie", "database"} {
-				t.Run(sessions, func(t *testing.T) { standaloneLaravelTUS(t, hostDB, sessions) })
+				t.Run(sessions, func(t *testing.T) { standaloneLaravelTUS(t, hostDB, sessions, false) })
 			}
 		})
 	}
 }
 
-func standaloneLaravelTUS(t *testing.T, hostDB, driver string) {
-	uploadDSN := isolatedPostgres(t, "uploads")
+func TestStandaloneLaravelTUSOnS3(t *testing.T) {
+	if os.Getenv("LARAVEL_UPLOAD_TEST_S3_ENDPOINT") == "" {
+		if os.Getenv("LARAVEL_UPLOAD_TEST_REQUIRE_S3") == "1" {
+			t.Fatal("missing S3 fixture configuration")
+		}
+		t.Skip("requires local S3 fixture")
+	}
+	for _, hostDB := range []string{"postgres", "mysql", "sqlite"} {
+		t.Run(hostDB, func(t *testing.T) { standaloneLaravelTUS(t, hostDB, "database", true) })
+	}
+}
+
+func standaloneLaravelTUS(t *testing.T, hostDB, driver string, onS3 bool) {
 	hostDSN := isolatedHostDB(t, hostDB)
 	root, key := t.TempDir(), crypt.GenerateKey(crypt.AES256CBC)
 	ctx := t.Context()
+	storageCfg := localStorage(root)
+	var primaryDisk config.Disk = config.LocalDisk{Root: root}
+	startBytes := 32
+	if onS3 {
+		endpoint := os.Getenv("LARAVEL_UPLOAD_TEST_S3_ENDPOINT")
+		addr, err := url.Parse(endpoint)
+		if err != nil || (addr.Scheme != "http" && addr.Scheme != "https") || addr.Hostname() != "127.0.0.1" {
+			t.Fatal("requires isolated loopback S3 fixture")
+		}
+		bucket, access, secret := os.Getenv("LARAVEL_UPLOAD_TEST_S3_BUCKET"), os.Getenv("LARAVEL_UPLOAD_TEST_S3_ACCESS_KEY"), os.Getenv("LARAVEL_UPLOAD_TEST_S3_SECRET_KEY")
+		if bucket == "" || access == "" || secret == "" {
+			t.Fatal("missing local S3 fixture fields")
+		}
+		tag := uuid.NewString()
+		storageCfg.Driver = host.StorageDriverS3
+		storageCfg.S3 = host.StorageS3Config{Endpoint: endpoint, Bucket: bucket, StagingBucket: bucket, Region: "us-east-1", AccessKey: access, SecretKey: secret, ForcePathStyle: true}
+		storageCfg.Public.Prefix = "media/v1/" + tag
+		storageCfg.Public.BaseURL = endpoint
+		storageCfg.Tus.StagingPrefix = "staging/v1/tus/" + tag
+		primaryDisk = config.S3Disk{Endpoint: endpoint, Bucket: bucket, Region: "us-east-1", PathStyle: true, Credentials: config.AWSCredentials{AccessKeyID: access, SecretAccessKey: secret}}
+		startBytes = 5 << 20
+	}
 	// One variant uses the package default, the other checks a nested project prefix.
 	prefix, mounted := "", "/uploads"
 	if driver == "database" {
@@ -60,11 +96,11 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string) {
 	}
 	tusPath := mounted + "/tus"
 	newHost := func(migrate bool) (*uploads, *laravel.App, *httptest.Server, func()) {
-		adapter, closeUploads, err := newUploads(ctx, uploadDSN, root, prefix, migrate)
+		adapter, closeUploads, err := newUploads(ctx, hostDB, hostDSN, prefix, storageCfg, migrate)
 		if err != nil {
 			t.Fatal(err)
 		}
-		app, err := laravel.New(options(root, key, hostDSN, driver, adapter))
+		app, err := laravel.New(options(root, key, hostDSN, driver, primaryDisk, adapter))
 		if err != nil {
 			closeUploads()
 			t.Fatal(err)
@@ -79,9 +115,9 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string) {
 	if got := db.From(appCtx).Dialect(); got != wantDialect {
 		t.Fatalf("Laravel database dialect: %v, want %v", got, wantDialect)
 	}
-	t.Logf("Laravel application DB: %s; separate GoUploads DB: postgres", hostDB)
+	t.Logf("Laravel application DB and GoUploads share one %s database", hostDB)
 	// The same stateless registration can participate in migration collection even while serving.
-	m, err := laravel.Migrations(options(root, key, hostDSN, driver, first))
+	m, err := laravel.Migrations(options(root, key, hostDSN, driver, primaryDisk, first))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,6 +152,10 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string) {
 	data, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==")
 	metadata := encodeMetadata("filename", "product.png", "entity_type", string(draftObject), "entity_id", strconv.FormatInt(product.ID, 10),
 		"context", "draft-photo", "file_type", "image", "skip_resize", "true")
+	if onS3 {
+		data = append(data, make([]byte, (6<<20)-len(data))...)
+	}
+	wantOffset := strconv.Itoa(startBytes)
 	head := http.Header{"Upload-Length": {strconv.Itoa(len(data))}, "Upload-Metadata": {metadata}}
 	owner.call(t, srv.URL, "GET", mounted, nil, nil, 404)
 	owner.call(t, srv.URL, "POST", mounted+"/upload", nil, nil, 404)
@@ -141,12 +181,12 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string) {
 	if offset := owner.call(t, srv.URL, "HEAD", upload, nil, nil, 200).header.Get("Upload-Offset"); offset != "0" {
 		t.Fatalf("oversized chunk changed offset: %q", offset)
 	}
-	owner.call(t, srv.URL, "PATCH", upload, chunk(0), data[:32], 204)
+	owner.call(t, srv.URL, "PATCH", upload, chunk(0), data[:startBytes], 204)
 	closeHost()
 	adapter, app, srv, closeNext := newHost(true) // New runtime, same durable DB, disk and cookie key. No worker.
 	closeHost = closeNext
 	other.call(t, srv.URL, "HEAD", upload, nil, nil, 403)
-	other.call(t, srv.URL, "PATCH", upload, chunk(32), data[32:], 403)
+	other.call(t, srv.URL, "PATCH", upload, chunk(startBytes), data[startBytes:], 403)
 	if err := model.Update(app.Context(ctx), &product, db.Values{"is_draft": false}); err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +194,7 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string) {
 	if err := model.Update(app.Context(ctx), &product, db.Values{"is_draft": true}); err != nil {
 		t.Fatal(err)
 	}
-	if offset := owner.call(t, srv.URL, "HEAD", upload, nil, nil, 200).header.Get("Upload-Offset"); offset != "32" {
+	if offset := owner.call(t, srv.URL, "HEAD", upload, nil, nil, 200).header.Get("Upload-Offset"); offset != wantOffset {
 		t.Fatalf("resume offset: %q", offset)
 	}
 	if driver == "database" {
@@ -174,12 +214,12 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string) {
 		owner.call(t, srv.URL, "HEAD", upload, nil, nil, 401)
 		owner = newClient(t)
 		owner.login(t, srv.URL, "owner@example.test")
-		if offset := owner.call(t, srv.URL, "HEAD", upload, nil, nil, 200).header.Get("Upload-Offset"); offset != "32" {
+		if offset := owner.call(t, srv.URL, "HEAD", upload, nil, nil, 200).header.Get("Upload-Offset"); offset != wantOffset {
 			t.Fatalf("resume offset with a new session: %q", offset)
 		}
-		t.Log("server invalidated previous session; same account signed in anew and resumed at 32 bytes with no second upload creation")
+		t.Log("server invalidated previous session; same account signed in anew and resumed from its prior offset with no second upload creation")
 	}
-	owner.call(t, srv.URL, "PATCH", upload, chunk(32), data[32:], 204)
+	owner.call(t, srv.URL, "PATCH", upload, chunk(startBytes), data[startBytes:], 204)
 	other.call(t, srv.URL, "POST", upload+"/complete", nil, nil, 403)
 	res := owner.call(t, srv.URL, "POST", upload+"/complete", nil, nil, 202)
 	var accept struct{ File struct{ ID int64 } }
@@ -187,7 +227,39 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string) {
 		t.Fatalf("invalid receipt: %s (%v)", res.body, err)
 	}
 	appCtx = app.Context(ctx)
-	queued, err := adapter.runtime.Files.GetByID(ctx, accept.File.ID)
+	// Repeat the same completion while the worker is stopped: no duplicate file or job.
+	repeated := owner.call(t, srv.URL, "POST", upload+"/complete", nil, nil, 202)
+	var replay struct{ File struct{ ID int64 } }
+	if err := json.Unmarshal(repeated.body, &replay); err != nil || replay.File.ID != accept.File.ID {
+		t.Fatalf("completion replay changed file ID: %s (%v)", repeated.body, err)
+	}
+	if onS3 {
+		// Expire the session while the queued file has not yet been finalized.
+		// Cleanup must retain the staging object already owned by the worker.
+		cutoff := time.Now().Add(48 * time.Hour)
+		cleaner, ok := adapter.store.(interface {
+			Cleanup(context.Context, time.Time) (int, error)
+		})
+		if !ok {
+			t.Fatal("S3 store has no cleanup")
+		}
+		if n, err := cleaner.Cleanup(ctx, cutoff); err != nil || n != 1 {
+			t.Fatalf("expire handed-off S3 session: %d (%v)", n, err)
+		}
+	}
+	nativeJobs, err := db.Table("jobs").Count(appCtx)
+	if err != nil || nativeJobs != 0 {
+		t.Fatalf("GoUploads touched Laravel queue: %d (%v)", nativeJobs, err)
+	}
+	jobsTable := "gouploads_jobs"
+	if hostDB == "postgres" {
+		jobsTable = "gouploads.jobs"
+	}
+	privateJobs, err := db.Table(jobsTable).Count(appCtx)
+	if err != nil || privateJobs != 1 {
+		t.Fatalf("expected one private finalization job: %d (%v)", privateJobs, err)
+	}
+	queued, err := adapter.files.GetByID(ctx, accept.File.ID)
 	if err != nil || queued.IsUploadCompleted() || queued.ObjectID.Int64() != product.ID || queued.GetData().Uploader.Status != host.FileUploadTaskStatusQueued {
 		t.Fatalf("expected durable queued file for draft %d: %#v (%v)", product.ID, queued, err)
 	}
@@ -215,7 +287,7 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string) {
 	deadline := time.Now().Add(10 * time.Second)
 	var keyOnDisk string
 	for time.Now().Before(deadline) {
-		f, err := adapter.runtime.Files.GetByID(ctx, accept.File.ID)
+		f, err := adapter.files.GetByID(ctx, accept.File.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -225,7 +297,7 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if !strings.HasPrefix(keyOnDisk, "media/v1/") {
+	if !strings.HasPrefix(keyOnDisk, storageCfg.Public.Prefix+"/") {
 		t.Fatalf("no finalized private object: %q", keyOnDisk)
 	}
 	// The test host controls attachment and publication of the same row.
@@ -244,11 +316,16 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string) {
 	if got := owner.call(t, srv.URL, "GET", photoPath, http.Header{"Range": {"bytes=0-7"}}, nil, 206).body; !bytes.Equal(got, data[:8]) {
 		t.Fatal("file range mismatch")
 	}
+	if onS3 {
+		if err := storage.Delete(appCtx, keyOnDisk); err != nil {
+			t.Fatal(err)
+		}
+	}
 	owner.call(t, srv.URL, "POST", tusPath, head, nil, 403) // Former draft can no longer upload.
-	t.Log("session auth + CSRF; second actor denied; resumed at 32 bytes after restart; persisted queued job; real worker after restart; native Laravel private read/range; same ID after publish")
+	t.Log("session auth + CSRF; second actor denied; resumed at stored offset after restart; persisted queued job; real worker after restart; native Laravel private read/range; same ID after publish")
 }
 
-func options(root, key, dsn, driver string, u *uploads) laravel.Options {
+func options(root, key, dsn, driver string, primaryDisk config.Disk, u *uploads) laravel.Options {
 	var packages []laravel.Package
 	if u != nil {
 		packages = append(packages, u.tus)
@@ -258,9 +335,9 @@ func options(root, key, dsn, driver string, u *uploads) laravel.Options {
 			"DATABASE_URL": dsn, "SESSION_DRIVER": driver}),
 		Drivers: []db.Driver{postgres.Driver, mysql.Driver, sqlite.Driver}, Packages: packages,
 		Configure: func(c *config.Config, _ *config.Env) {
-			c.Filesystems = config.Filesystems{Default: "local", Disks: map[string]config.Disk{"local": config.LocalDisk{Root: root}}}
+			c.Filesystems = config.Filesystems{Default: "local", Disks: map[string]config.Disk{"local": primaryDisk}}
 		},
-		Migrations: []db.Migration{{Name: "create_sessions_table", Run: session.CreateTable}, {Name: "create_probe_tables", Run: func(ctx context.Context) error {
+		Migrations: []db.Migration{{Name: "create_laravel_queue_tables", Run: queue.CreateTables}, {Name: "create_sessions_table", Run: session.CreateTable}, {Name: "create_probe_tables", Run: func(ctx context.Context) error {
 			if err := schema.Create(ctx, "users", func(b *schema.Blueprint) {
 				b.ID()
 				b.String("email")

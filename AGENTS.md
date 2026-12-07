@@ -6,7 +6,7 @@
 - Laravel owns sessions, CSRF, authorization policy, file delivery, and draft publication.
   GoUploads owns TUS storage and durable finalization. The adapter only wires routes and actors.
 - No implicit migrations, workers, queue replacement, UUID allocation, or draft creation.
-- Run the example on Laravel PostgreSQL, MySQL and SQLite, with a separate PostgreSQL
-  GoUploads database, on both supported dependency graphs before reporting
+- Run the example on PostgreSQL, MySQL and SQLite with one database per case,
+  and exercise both original storage providers before reporting
   readiness. Exercise authorization, session renewal, restored offsets, and real finalization.
 - Do not change the GoUploads core or Flint, publish tags, or add automatic CI under this scope.
