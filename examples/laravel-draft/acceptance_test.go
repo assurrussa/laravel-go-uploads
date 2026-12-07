@@ -1,0 +1,451 @@
+package probe
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/assurrussa/gouploads/host"
+	"github.com/jackc/pgx/v5"
+	laravel "go.laravel.com"
+	"go.laravel.com/auth"
+	"go.laravel.com/config"
+	"go.laravel.com/crypt"
+	"go.laravel.com/db"
+	"go.laravel.com/db/mysql"
+	"go.laravel.com/db/postgres"
+	"go.laravel.com/db/sqlite"
+	"go.laravel.com/hash"
+	"go.laravel.com/model"
+	"go.laravel.com/routing"
+	"go.laravel.com/schema"
+	"go.laravel.com/session"
+	"go.laravel.com/web"
+)
+
+const fixtureSecret = "local Laravel attachment fixture only"
+
+func TestStandaloneLaravelTUS(t *testing.T) {
+	for _, hostDB := range []string{"postgres", "mysql", "sqlite"} {
+		t.Run(hostDB, func(t *testing.T) {
+			for _, sessions := range []string{"cookie", "database"} {
+				t.Run(sessions, func(t *testing.T) { standaloneLaravelTUS(t, hostDB, sessions) })
+			}
+		})
+	}
+}
+
+func standaloneLaravelTUS(t *testing.T, hostDB, driver string) {
+	uploadDSN := isolatedPostgres(t, "uploads")
+	hostDSN := isolatedHostDB(t, hostDB)
+	root, key := t.TempDir(), crypt.GenerateKey(crypt.AES256CBC)
+	ctx := t.Context()
+	// One variant uses the package default, the other checks a nested project prefix.
+	prefix, mounted := "", "/uploads"
+	if driver == "database" {
+		prefix, mounted = "/demo/uploads", "/demo/uploads"
+	}
+	tusPath := mounted + "/tus"
+	newHost := func(migrate bool) (*uploads, *laravel.App, *httptest.Server, func()) {
+		adapter, closeUploads, err := newUploads(ctx, uploadDSN, root, prefix, migrate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		app, err := laravel.New(options(root, key, hostDSN, driver, adapter))
+		if err != nil {
+			closeUploads()
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(app)
+		return adapter, app, srv, func() { srv.Close(); _ = app.Close(); closeUploads() }
+	}
+	first, app, srv, closeHost := newHost(true)
+	defer func() { closeHost() }()
+	appCtx := app.Context(ctx)
+	wantDialect := map[string]db.Dialect{"postgres": db.Postgres, "mysql": db.MySQL, "sqlite": db.SQLite}[hostDB]
+	if got := db.From(appCtx).Dialect(); got != wantDialect {
+		t.Fatalf("Laravel database dialect: %v, want %v", got, wantDialect)
+	}
+	t.Logf("Laravel application DB: %s; separate GoUploads DB: postgres", hostDB)
+	// The same stateless registration can participate in migration collection even while serving.
+	m, err := laravel.Migrations(options(root, key, hostDSN, driver, first))
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrator := db.Migrator{DB: db.From(appCtx), Migrations: m}
+	if ran, err := migrator.Migrate(appCtx); err != nil || ran < 1 {
+		t.Fatalf("host migration: %d %v", ran, err)
+	}
+	if ran, err := migrator.Migrate(appCtx); err != nil || ran != 0 {
+		t.Fatalf("repeat host migration: %d %v", ran, err)
+	}
+	secret, err := hash.Make(appCtx, fixtureSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, email := range []string{"owner@example.test", "other@example.test", "unmapped@example.test"} {
+		actorKey := host.NewUserID().String()
+		if email == "unmapped@example.test" {
+			actorKey = (host.UserID{}).String()
+		}
+		if err := model.Create(appCtx, &user{Email: email, Password: secret, UploadActor: actorKey}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	product := draft{OwnerID: 1, IsDraft: true}
+	if err := model.Create(appCtx, &product); err != nil {
+		t.Fatal(err)
+	}
+	owner, other, guest := newClient(t), newClient(t), newClient(t)
+	owner.login(t, srv.URL, "owner@example.test")
+	other.login(t, srv.URL, "other@example.test")
+	guest.csrf(t, srv.URL)
+	data, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==")
+	metadata := encodeMetadata("filename", "product.png", "entity_type", string(draftObject), "entity_id", strconv.FormatInt(product.ID, 10),
+		"context", "draft-photo", "file_type", "image", "skip_resize", "true")
+	head := http.Header{"Upload-Length": {strconv.Itoa(len(data))}, "Upload-Metadata": {metadata}}
+	owner.call(t, srv.URL, "GET", mounted, nil, nil, 404)
+	owner.call(t, srv.URL, "POST", mounted+"/upload", nil, nil, 404)
+	owner.call(t, srv.URL, "OPTIONS", tusPath, nil, nil, 204)
+	guest.call(t, srv.URL, "POST", tusPath, head, nil, 401)
+	unmapped := newClient(t)
+	unmapped.login(t, srv.URL, "unmapped@example.test")
+	unmapped.call(t, srv.URL, "POST", tusPath, head, nil, 401)
+	other.call(t, srv.URL, "POST", tusPath, head, nil, 403)
+	badToken := owner
+	badToken.token = ""
+	badToken.call(t, srv.URL, "POST", tusPath, head, nil, 419)
+	location := owner.call(t, srv.URL, "POST", tusPath, head, nil, 201).header.Get("Location")
+	p, err := url.Parse(location)
+	if err != nil || !strings.HasPrefix(p.Path, tusPath+"/") {
+		t.Fatalf("unexpected location %q (%v)", location, err)
+	}
+	upload := p.Path
+	chunk := func(offset int) http.Header {
+		return http.Header{"Content-Type": {"application/offset+octet-stream"}, "Upload-Offset": {strconv.Itoa(offset)}}
+	}
+	owner.call(t, srv.URL, "PATCH", upload, chunk(0), make([]byte, (8<<20)+1), 413)
+	if offset := owner.call(t, srv.URL, "HEAD", upload, nil, nil, 200).header.Get("Upload-Offset"); offset != "0" {
+		t.Fatalf("oversized chunk changed offset: %q", offset)
+	}
+	owner.call(t, srv.URL, "PATCH", upload, chunk(0), data[:32], 204)
+	closeHost()
+	adapter, app, srv, closeNext := newHost(true) // New runtime, same durable DB, disk and cookie key. No worker.
+	closeHost = closeNext
+	other.call(t, srv.URL, "HEAD", upload, nil, nil, 403)
+	other.call(t, srv.URL, "PATCH", upload, chunk(32), data[32:], 403)
+	if err := model.Update(app.Context(ctx), &product, db.Values{"is_draft": false}); err != nil {
+		t.Fatal(err)
+	}
+	owner.call(t, srv.URL, "HEAD", upload, nil, nil, 403)
+	if err := model.Update(app.Context(ctx), &product, db.Values{"is_draft": true}); err != nil {
+		t.Fatal(err)
+	}
+	if offset := owner.call(t, srv.URL, "HEAD", upload, nil, nil, 200).header.Get("Upload-Offset"); offset != "32" {
+		t.Fatalf("resume offset: %q", offset)
+	}
+	if driver == "database" {
+		// Capture the actual signed-in cookie to prove the server rejects it after logout.
+		parsed, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := newClient(t)
+		cookies := owner.http.Jar.Cookies(parsed)
+		if len(cookies) == 0 {
+			t.Fatal("no authenticated cookie to test")
+		}
+		old.http.Jar.SetCookies(parsed, cookies)
+		owner.call(t, srv.URL, "POST", "/logout", nil, nil, 204)
+		old.call(t, srv.URL, "HEAD", upload, nil, nil, 401)
+		owner.call(t, srv.URL, "HEAD", upload, nil, nil, 401)
+		owner = newClient(t)
+		owner.login(t, srv.URL, "owner@example.test")
+		if offset := owner.call(t, srv.URL, "HEAD", upload, nil, nil, 200).header.Get("Upload-Offset"); offset != "32" {
+			t.Fatalf("resume offset with a new session: %q", offset)
+		}
+		t.Log("server invalidated previous session; same account signed in anew and resumed at 32 bytes with no second upload creation")
+	}
+	owner.call(t, srv.URL, "PATCH", upload, chunk(32), data[32:], 204)
+	other.call(t, srv.URL, "POST", upload+"/complete", nil, nil, 403)
+	res := owner.call(t, srv.URL, "POST", upload+"/complete", nil, nil, 202)
+	var accept struct{ File struct{ ID int64 } }
+	if err := json.Unmarshal(res.body, &accept); err != nil || accept.File.ID == 0 {
+		t.Fatalf("invalid receipt: %s (%v)", res.body, err)
+	}
+	appCtx = app.Context(ctx)
+	queued, err := adapter.runtime.Files.GetByID(ctx, accept.File.ID)
+	if err != nil || queued.IsUploadCompleted() || queued.ObjectID.Int64() != product.ID || queued.GetData().Uploader.Status != host.FileUploadTaskStatusQueued {
+		t.Fatalf("expected durable queued file for draft %d: %#v (%v)", product.ID, queued, err)
+	}
+	photoPath := fmt.Sprintf("/drafts/%d/photo", product.ID)
+	owner.call(t, srv.URL, "GET", photoPath, nil, nil, 404)
+
+	closeHost()
+	adapter, app, srv, closeNext = newHost(false) // Restart after enqueue; worker starts explicitly.
+	closeHost = closeNext
+	appCtx = app.Context(ctx)
+	workerCtx, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- adapter.worker.Run(workerCtx) }()
+	defer func() {
+		stop()
+		select {
+		case err := <-done:
+			if err != nil && err != context.Canceled {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("worker did not stop")
+		}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	var keyOnDisk string
+	for time.Now().Before(deadline) {
+		f, err := adapter.runtime.Files.GetByID(ctx, accept.File.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.IsUploadCompleted() {
+			keyOnDisk = f.GetData().Presets["main"].RelativePath
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.HasPrefix(keyOnDisk, "media/v1/") {
+		t.Fatalf("no finalized private object: %q", keyOnDisk)
+	}
+	// The test host controls attachment and publication of the same row.
+	if err := model.Update(appCtx, &product, db.Values{"photo_key": keyOnDisk, "is_draft": false}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := model.Query[draft]().Find(appCtx, product.ID)
+	if err != nil || got.IsDraft || got.PhotoKey != keyOnDisk || got.ID != product.ID {
+		t.Fatalf("publish changed row/key: %#v %v", got, err)
+	}
+	guest.call(t, srv.URL, "GET", photoPath, nil, nil, 401)
+	other.call(t, srv.URL, "GET", photoPath, nil, nil, 404)
+	if got := owner.call(t, srv.URL, "GET", photoPath, nil, nil, 200).body; !bytes.Equal(got, data) {
+		t.Fatal("file mismatch")
+	}
+	if got := owner.call(t, srv.URL, "GET", photoPath, http.Header{"Range": {"bytes=0-7"}}, nil, 206).body; !bytes.Equal(got, data[:8]) {
+		t.Fatal("file range mismatch")
+	}
+	owner.call(t, srv.URL, "POST", tusPath, head, nil, 403) // Former draft can no longer upload.
+	t.Log("session auth + CSRF; second actor denied; resumed at 32 bytes after restart; persisted queued job; real worker after restart; native Laravel private read/range; same ID after publish")
+}
+
+func options(root, key, dsn, driver string, u *uploads) laravel.Options {
+	var packages []laravel.Package
+	if u != nil {
+		packages = append(packages, u.tus)
+	}
+	return laravel.Options{
+		Env: config.NewEnv(map[string]string{"APP_ENV": "testing", "APP_KEY": key, "APP_BASE_PATH": root, "APP_URL": "http://127.0.0.1",
+			"DATABASE_URL": dsn, "SESSION_DRIVER": driver}),
+		Drivers: []db.Driver{postgres.Driver, mysql.Driver, sqlite.Driver}, Packages: packages,
+		Configure: func(c *config.Config, _ *config.Env) {
+			c.Filesystems = config.Filesystems{Default: "local", Disks: map[string]config.Disk{"local": config.LocalDisk{Root: root}}}
+		},
+		Migrations: []db.Migration{{Name: "create_sessions_table", Run: session.CreateTable}, {Name: "create_probe_tables", Run: func(ctx context.Context) error {
+			if err := schema.Create(ctx, "users", func(b *schema.Blueprint) {
+				b.ID()
+				b.String("email")
+				b.String("password")
+				b.String("remember_token").Nullable()
+				b.String("upload_actor").Unique()
+			}); err != nil {
+				return err
+			}
+			return schema.Create(ctx, "drafts", func(b *schema.Blueprint) {
+				b.ID()
+				b.BigInteger("owner_id")
+				b.Boolean("is_draft")
+				b.String("photo_key")
+			})
+		}}},
+		Middleware: func(m *laravel.Middleware, _ *config.Config) { m.Web.Append(auth.Session[user]{}) },
+		Routes: laravel.Routes{Web: func(r *routing.Router, _ *config.Config) {
+			r.Get("/csrf", func(req *web.Request) *web.Response { return web.Text(req.Session().Token()) })
+			r.Post("/login", func(req *web.Request) *web.Response {
+				u, err := auth.Validate[user](req, req.FormValue("email"), req.FormValue("password"))
+				if err != nil {
+					return web.Fail(err)
+				}
+				if u == nil {
+					return web.Abort(401)
+				}
+				if err := auth.Login(req, u, false); err != nil {
+					return web.Fail(err)
+				}
+				return web.NoContent()
+			})
+			r.Post("/logout", func(req *web.Request) *web.Response {
+				if err := auth.Logout(req); err != nil {
+					return web.Fail(err)
+				}
+				return web.NoContent()
+			})
+			r.Get("/drafts/{id}/photo", readPhoto)
+		}},
+	}
+}
+
+type client struct {
+	http  *http.Client
+	token string
+}
+type response struct {
+	header http.Header
+	body   []byte
+}
+
+func newClient(t *testing.T) client {
+	j, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client{http: &http.Client{Jar: j, Timeout: 10 * time.Second}}
+}
+func (c *client) csrf(t *testing.T, base string) {
+	t.Helper()
+	c.token = string(c.call(t, base, "GET", "/csrf", nil, nil, 200).body)
+}
+func (c *client) login(t *testing.T, base, id string) {
+	t.Helper()
+	c.csrf(t, base)
+	c.call(t, base, "POST", "/login", http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}, []byte(url.Values{"email": {id}, "password": {fixtureSecret}}.Encode()), 204)
+	c.csrf(t, base)
+}
+func (c client) call(t *testing.T, base, method, path string, header http.Header, raw []byte, want int) response {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, base+path, bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range header {
+		req.Header[k] = v
+	}
+	req.Header.Set("Tus-Resumable", "1.0.0")
+	req.Header.Set("Accept", "application/json")
+	if c.token != "" {
+		req.Header.Set("X-CSRF-Token", c.token)
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != want {
+		t.Fatalf("%s %s: want %d got %d %s", method, path, want, res.StatusCode, body)
+	}
+	return response{res.Header, body}
+}
+func encodeMetadata(values ...string) string {
+	parts := make([]string, 0, len(values)/2)
+	for i := 0; i < len(values); i += 2 {
+		parts = append(parts, values[i]+" "+base64.StdEncoding.EncodeToString([]byte(values[i+1])))
+	}
+	return strings.Join(parts, ",")
+}
+func isolatedHostDB(t *testing.T, driver string) string {
+	t.Helper()
+	switch driver {
+	case "postgres":
+		return isolatedPostgres(t, "host")
+	case "sqlite":
+		// Runtime restarts must see the same application database.
+		return "sqlite://" + filepath.Join(t.TempDir(), "laravel.sqlite")
+	case "mysql":
+		return isolatedMySQL(t)
+	default:
+		t.Fatalf("unknown application driver: %q", driver)
+		return ""
+	}
+}
+
+func isolatedMySQL(t *testing.T) string {
+	t.Helper()
+	admin := os.Getenv("LARAVEL_UPLOAD_TEST_MYSQL")
+	if admin == "" {
+		if os.Getenv("LARAVEL_UPLOAD_TEST_REQUIRE_ALL") == "1" {
+			t.Fatal("matrix requires LARAVEL_UPLOAD_TEST_MYSQL")
+		}
+		t.Skip("set LARAVEL_UPLOAD_TEST_MYSQL to a disposable MySQL admin URL")
+	}
+	u, err := url.Parse(admin)
+	if err != nil || u.Scheme != "mysql" || u.Hostname() != "127.0.0.1" || u.Path != "/mysql" {
+		t.Fatal("requires loopback administrative MySQL fixture")
+	}
+	pool, _, err := mysql.Driver.Open(db.Config{URL: admin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "laravel_upload_host_" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	if _, err := pool.ExecContext(t.Context(), "CREATE DATABASE "+name); err != nil {
+		_ = pool.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := pool.ExecContext(ctx, "DROP DATABASE "+name); err != nil {
+			t.Error(err)
+		}
+		_ = pool.Close()
+	})
+	u.Path = "/" + name
+	return u.String()
+}
+
+func isolatedPostgres(t *testing.T, purpose string) string {
+	t.Helper()
+	admin := os.Getenv("LARAVEL_UPLOAD_TEST_POSTGRES")
+	if admin == "" {
+		if os.Getenv("LARAVEL_UPLOAD_TEST_REQUIRE_ALL") == "1" {
+			t.Fatal("matrix requires LARAVEL_UPLOAD_TEST_POSTGRES")
+		}
+		t.Skip("set LARAVEL_UPLOAD_TEST_POSTGRES to a disposable PostgreSQL admin DSN")
+	}
+	u, err := url.Parse(admin)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Hostname() != "127.0.0.1" || u.Path != "/postgres" {
+		t.Fatal("requires loopback administrative PostgreSQL fixture")
+	}
+	conn, err := pgx.Connect(t.Context(), admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "laravel_upload_" + purpose + "_" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	identifier := pgx.Identifier{name}.Sanitize()
+	if _, err := conn.Exec(t.Context(), "CREATE DATABASE "+identifier); err != nil {
+		_ = conn.Close(t.Context())
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(ctx, "DROP DATABASE "+identifier); err != nil {
+			t.Error(err)
+		}
+		_ = conn.Close(ctx)
+	})
+	u.Path = "/" + name
+	return u.String()
+}
