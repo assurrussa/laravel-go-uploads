@@ -3,7 +3,11 @@
 File uploads for Laravel Go. The first driver, [GoUploads](drivers/gouploads),
 mounts resumable TUS uploads. It uses Laravel Go v0.2.0 and separate,
 pinned GoUploads core and SQL-backend modules, with no dependency on Flint.
-This repository does not yet have a tagged release.
+[v0.1.0](https://github.com/assurrussa/laravel-go-uploads/tree/v0.1.0) is the first published version. Install the driver from your Laravel Go application:
+
+```sh
+go get github.com/assurrussa/laravel-go-uploads/drivers/gouploads@v0.1.0
+```
 
 ## Connect to an existing host
 
