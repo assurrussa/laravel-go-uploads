@@ -36,6 +36,15 @@ This repository does not yet have a tagged release.
    sends the native CSRF token on state-changing requests and retains the
    upload URL to resume with HEAD and PATCH after login. The package does
    not mount file listing, reads, deletion or multipart routes.
+4. After the last successful PATCH (the offset equals the upload length),
+   send `POST <upload-url>/complete` to that same upload URL plus `/complete`,
+   with the same session and CSRF protection. This GoUploads endpoint is
+   separate from the TUS PATCH: PATCH stores bytes but does not enqueue
+   finalization. The first successful completion returns `202 Accepted`
+   with the file ID. This acknowledges the queued work, not a file ready to
+   serve; the Outbox worker must finish before the application delivers it.
+   If you lose the completion response, retry the same completion URL
+   instead of uploading the file again.
 
 Migration execution, persistent storage, and startup/shutdown of the Outbox
 worker remain explicit. Keep GoUploads' transactional Outbox for finalization:
