@@ -88,6 +88,11 @@ func standaloneLaravelTUS(t *testing.T, hostDB, driver string, onS3 bool) {
 
 func runLaravelTUS(t *testing.T, hostDB, driver string, onS3, nativeFinalDisk bool) {
 	t.Helper()
+	runLaravelTUSWithProcessing(t, hostDB, driver, onS3, nativeFinalDisk, "")
+}
+
+func runLaravelTUSWithProcessing(t *testing.T, hostDB, driver string, onS3, nativeFinalDisk bool, mode processingMode) {
+	t.Helper()
 	hostDSN := isolatedHostDB(t, hostDB)
 	if nativeFinalDisk {
 		hostDSN = nativeHostDSN(t, hostDB, hostDSN)
@@ -108,24 +113,26 @@ func runLaravelTUS(t *testing.T, hostDB, driver string, onS3, nativeFinalDisk bo
 		prefix, mounted = "/demo/uploads", "/demo/uploads"
 	}
 	tusPath := mounted + "/tus"
+	var processingRollback *checksumRollback
+	if mode == viaOutbox {
+		processingRollback = newChecksumRollback()
+	}
 	newHost := func(migrate bool) (*uploads, *laravel.App, *httptest.Server, func()) {
 		u, conn, closeUploads := openUploadFixture(t, ctx, uploadFixtureOptions{
-			dsn: hostDSN, dialect: hostDB, prefix: prefix, config: storageCfg, storage: finalStorage, native: nativeFinalDisk,
+			dsn: hostDSN, dialect: hostDB, prefix: prefix, config: storageCfg, storage: finalStorage,
+			native: nativeFinalDisk, checksumRollback: processingRollback,
 		}, migrate)
 		appOpts := options(root, key, hostDSN, driver, primaryDisk, u)
-		appOpts.DB = conn
-		app, err := laravel.New(appOpts)
-		if err != nil {
-			closeUploads()
-			closeLaravelFixtureDB(conn)
-			t.Fatal(err)
-		}
+		app := startDraftFixtureApp(t, appOpts, u, conn, closeUploads, mode)
 		srv := httptest.NewServer(app)
 		return u, app, srv, func() { srv.Close(); _ = app.Close(); closeUploads() }
 	}
 	first, app, srv, closeHost := newHost(true)
 	defer func() { closeHost() }()
 	hostOptions := options(root, key, hostDSN, driver, primaryDisk, first)
+	if mode != "" {
+		hostOptions.Migrations = append(hostOptions.Migrations, checksumMigration)
+	}
 	product := prepareDraft(t, app.Context(ctx), hostDB, password, hostOptions)
 
 	owner, other, guest := newClient(t), newClient(t), newClient(t)
@@ -209,6 +216,9 @@ func runLaravelTUS(t *testing.T, hostDB, driver string, onS3, nativeFinalDisk bo
 	appCtx = app.Context(ctx)
 	stopWorker := startUploadWorker(t, appCtx, adapter)
 	defer stopWorker()
+	if processingRollback != nil {
+		processingRollback.verify(t, appCtx, adapter.files, fileID)
+	}
 	keyOnDisk := waitForFinalizedKey(t, adapter.files, fileID, storageCfg.Public.Prefix)
 	if nativeFinalDisk {
 		if _, err := os.Stat(filepath.Join(storageCfg.Local.Root, keyOnDisk)); !errors.Is(err, os.ErrNotExist) {
@@ -216,7 +226,9 @@ func runLaravelTUS(t *testing.T, hostDB, driver string, onS3, nativeFinalDisk bo
 		}
 	}
 	// The test host controls attachment and publication of the same row.
-	if err := model.Update(appCtx, &product, db.Values{"photo_key": keyOnDisk, "is_draft": false}); err != nil {
+	if mode == viaLaravel {
+		publishChecksumDraft(t, appCtx, &product, fileID, keyOnDisk)
+	} else if err := publishDraft(appCtx, &product, keyOnDisk); err != nil {
 		t.Fatal(err)
 	}
 	got, err := model.Query[draft]().Find(appCtx, product.ID)
@@ -232,6 +244,9 @@ func runLaravelTUS(t *testing.T, hostDB, driver string, onS3, nativeFinalDisk bo
 	if got := owner.call(t, srv.URL, "GET", photoPath, rangeHeader, nil, 206).body; !bytes.Equal(got, data[:8]) {
 		t.Fatal("file range mismatch")
 	}
+	if mode != "" {
+		verifyChecksumExample(t, appCtx, mode, fileID, data)
+	}
 	if onS3 {
 		if err := storage.Delete(appCtx, keyOnDisk); err != nil {
 			t.Fatal(err)
@@ -241,11 +256,35 @@ func runLaravelTUS(t *testing.T, hostDB, driver string, onS3, nativeFinalDisk bo
 	t.Log("resumed upload, finalized after restart, and verified private reads and publication")
 }
 
+func startDraftFixtureApp(
+	t *testing.T, opts laravel.Options, u *uploads, conn *db.DB, closeUploads func(), mode processingMode,
+) *laravel.App {
+	t.Helper()
+	opts.DB = conn
+	closeFailed := func() {
+		closeUploads()
+		closeLaravelFixtureDB(conn)
+	}
+	if mode != "" {
+		if err := configureChecksumExample(&opts, u, mode); err != nil {
+			closeFailed()
+			t.Fatal(err)
+		}
+	}
+	app, err := laravel.New(opts)
+	if err != nil {
+		closeFailed()
+		t.Fatal(err)
+	}
+	return app
+}
+
 type uploadFixtureOptions struct {
 	dsn, dialect, prefix string
 	config               host.StorageConfig
 	storage              host.Storage
 	native               bool
+	checksumRollback     *checksumRollback
 }
 
 func openUploadFixture(t *testing.T, ctx context.Context, opts uploadFixtureOptions, migrate bool) (*uploads, *db.DB, func()) {
@@ -261,14 +300,28 @@ func openUploadFixture(t *testing.T, ctx context.Context, opts uploadFixtureOpti
 	if err != nil {
 		t.Fatal(err)
 	}
-	u, _, closeUploads, err := newLaravelOwnedUploads(
-		ctx, conn, opts.dsn, opts.dialect, opts.prefix, opts.config, opts.storage, migrate,
-	)
+	u, closeUploads, err := openNativeUploadFixture(ctx, conn, opts, migrate)
 	if err != nil {
 		closeLaravelFixtureDB(conn)
 		t.Fatal(err)
 	}
 	return u, conn, closeUploads
+}
+
+func openNativeUploadFixture(
+	ctx context.Context, conn *db.DB, opts uploadFixtureOptions, migrate bool,
+) (*uploads, func(), error) {
+	if opts.checksumRollback == nil {
+		u, _, closeUploads, err := newLaravelOwnedUploads(
+			ctx, conn, opts.dsn, opts.dialect, opts.prefix, opts.config, opts.storage, migrate,
+		)
+		return u, closeUploads, err
+	}
+	writer := nativeUploadWriter{conn: conn, transaction: opts.checksumRollback.wrap(laraveluploads.HostTransaction(conn))}
+	u, _, closeUploads, err := newLaravelOwnedUploadsWithWriter(
+		ctx, writer, opts.dsn, opts.dialect, opts.prefix, opts.config, opts.storage, migrate,
+	)
+	return u, closeUploads, err
 }
 
 func closeLaravelFixtureDB(conn *db.DB) {

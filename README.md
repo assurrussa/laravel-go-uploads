@@ -156,3 +156,54 @@ Mount persistent private storage for GoUploads' local staging, including
 `<Local.Root>/tmp/tus`, and make the staging files readable by the upload
 worker. Keep that volume when replacing a web process. A final disk on S3
 does not make the local spool durable or shared across independent replicas.
+
+### One photo checksum, two queue entry points
+
+The draft example can compute a SHA-256 checksum of the finalized original on
+the private Laravel disk. The operation reads the file record and stores one
+row keyed by file ID. Redelivery through either queue converges on the same
+row without creating duplicate metadata. There is no external image tool or
+transcoding dependency. Choose **one** route for this operation:
+
+- **Laravel Queue:** register the typed job in `laravel.Options.Jobs`. The
+  application dispatches it when it publishes the draft with the finalized
+  photo. The typed Laravel job serializes `file_id` inside Laravel's queue
+  envelope. On Laravel Go v0.2.0, dispatch inside that transaction runs after
+  commit and is skipped on rollback. This is not an atomic database outbox:
+  a queue publish failure after commit does not undo publication.
+- **GoUploads AfterJobs:** return the job from the upload strategy's
+  `GetAfterJobs` and register the matching adapter on the existing Outbox
+  worker. Its native after-process payload carries `fileId` and optional
+  `meta`; the adapter checks the event and reads the authoritative file
+  key from the repository, not from metadata. GoUploads inserts the
+  after-job in the same writer transaction as
+  file finalization. No separate Laravel Queue dispatch is needed. This runs
+  on upload finalization, so it does not wait for the draft to be published.
+
+See [the operation and adapters](examples/laravel-draft/after_jobs.go) and
+[the end-to-end example](examples/laravel-draft/after_jobs_test.go). Run
+`go test -count=1 -v ./examples/laravel-draft -run '^TestDraftPhotoChecksum$'`
+against SQLite, or set the disposable PostgreSQL and MySQL fixture URLs listed
+above for the full matrix. The example uses the existing local TUS spool and
+final local disk; the operation addresses Laravel's configured disk, not the
+spool. It does not register jobs or change configuration for library users.
+This is an OriginalOnly example; it neither enables nor changes the existing
+Media Resizer pipeline.
+
+#### A Laravel job can conditionally dispatch another Laravel job
+
+A typed Laravel job can persist optional application settings as job fields.
+In the [worker example](examples/laravel-draft/queue_followup_test.go), the
+parent's `Handle` validates those settings, completes its business operation,
+and calls `queue.Dispatch` for a registered child only when enabled. The same
+native worker processes both jobs. Missing, disabled, or invalid settings
+and failed operations never enqueue a child.
+
+```sh
+go test -count=1 -v ./examples/laravel-draft -run '^TestLaravelWorkerDispatchesMetadataFollowup$'
+```
+
+This is application logic, independent of the GoUploads `GetAfterJobs` hook.
+It does not make the business write and child dispatch atomic. If they must
+survive a process failure together, record the follow-up in a transactional
+outbox and make processing idempotent.
