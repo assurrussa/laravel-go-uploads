@@ -48,6 +48,7 @@ type draft struct {
 }
 
 type uploads struct {
+	handler    *host.UploadHandler
 	files      host.FileRepository
 	worker     *outbox.Service
 	openWorker func(context.Context) (*outbox.Service, func(), error)
@@ -220,7 +221,7 @@ func mountUploads(
 	if err != nil {
 		return nil, err
 	}
-	return &uploads{files: files, worker: worker, tus: tus, store: store}, nil
+	return &uploads{handler: handler, files: files, worker: worker, tus: tus, store: store}, nil
 }
 
 type imageStrategy struct{}
