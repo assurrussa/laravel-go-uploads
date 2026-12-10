@@ -38,7 +38,8 @@ func trustedProcessor(u *url.URL) bool {
 	if ip := net.ParseIP(host); ip != nil {
 		return ip.IsLoopback() || ip.IsPrivate()
 	}
-	return host != "" && (!strings.Contains(host, ".") || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".localhost"))
+	return host != "" &&
+		(!strings.Contains(host, ".") || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".localhost"))
 }
 
 func rejectResizeRedirect(*http.Request, []*http.Request) error {

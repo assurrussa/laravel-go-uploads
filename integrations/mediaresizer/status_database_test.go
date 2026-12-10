@@ -21,12 +21,12 @@ import (
 	"testing"
 	"time"
 
-	resizer "github.com/assurrussa/laravel-go-uploads/integrations/mediaresizer"
-
 	"go.laravel.com/db"
 	"go.laravel.com/db/mysql"
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
+
+	resizer "github.com/assurrussa/laravel-go-uploads/integrations/mediaresizer"
 )
 
 func TestJobStateIgnoresMalformedDatabasePayloads(t *testing.T) {

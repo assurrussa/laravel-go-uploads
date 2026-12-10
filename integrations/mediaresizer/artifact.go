@@ -3,6 +3,7 @@ package mediaresizer
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -66,11 +67,26 @@ func (p *Pipeline) save(ctx context.Context, ticket ticket, artifact Artifact) e
 	if http.DetectContentType(header[:n]) != contentType {
 		return errors.New("invalid media artifact type")
 	}
+	info := host.FilePreset{
+		PresetName: name, RelativePath: output, Size: size, MimeType: contentType, MediaType: ticket.MediaType,
+		ChecksumSHA256: hex.EncodeToString(digest.Sum(nil)),
+	}
+	needsWrite, err := p.reserveDerivative(ctx, ticket, info)
+	if err != nil || !needsWrite {
+		return err
+	}
+	return p.commitDerivative(ctx, ticket, info, temp)
+}
+
+func (p *Pipeline) reserveDerivative(ctx context.Context, ticket ticket, info host.FilePreset) (bool, error) {
+	name, output := info.PresetName, info.RelativePath
+	preset := host.PresetName(name)
+	contentType := info.MimeType
 	// Reserve the key before touching the disk. If the disk write succeeds
 	// but the last SQL commit does not, the native deletion plan will still
 	// find this object. A reservation is never exposed as a ready derivative.
 	needsWrite := false
-	if err := p.deps.Transaction.RunInTx(ctx, func(ctx context.Context) error {
+	err := p.deps.Transaction.RunInTx(ctx, func(ctx context.Context) error {
 		needsWrite = false
 		file, err := p.deps.Files.GetByIDForUpdate(ctx, ticket.FileID)
 		if err != nil || file.ID != ticket.FileID {
@@ -97,11 +113,16 @@ func (p *Pipeline) save(ctx context.Context, ticket ticket, artifact Artifact) e
 		file.SetData(data)
 		needsWrite = true
 		return p.deps.Files.Update(ctx, file.ID, file)
-	}); err != nil || !needsWrite {
-		return err
-	}
+	})
+	return needsWrite, err
+}
+
+func (p *Pipeline) commitDerivative(ctx context.Context, ticket ticket, info host.FilePreset, verified io.ReaderAt) error {
+	name, output := info.PresetName, info.RelativePath
+	preset := host.PresetName(name)
+	contentType := info.MimeType
 	var committed host.File
-	err = p.deps.Transaction.RunInTx(ctx, func(ctx context.Context) error {
+	err := p.deps.Transaction.RunInTx(ctx, func(ctx context.Context) error {
 		committed = host.File{}
 		file, err := p.deps.Files.GetByIDForUpdate(ctx, ticket.FileID)
 		if err != nil || file.ID != ticket.FileID {
@@ -125,13 +146,10 @@ func (p *Pipeline) save(ctx context.Context, ticket ticket, artifact Artifact) e
 		// Hold the row lock across the bounded write so native deletion
 		// cannot finish removing this key before the object is written.
 		// The transaction runner may replay the callback after a rollback.
-		if err := disk.WriteStream(ctx, output, io.NewSectionReader(temp, 0, size)); err != nil {
+		if err := disk.WriteStream(ctx, output, io.NewSectionReader(verified, 0, info.Size)); err != nil {
 			return err
 		}
-		data.Presets[preset] = host.FilePreset{
-			PresetName: name, RelativePath: output, Size: size, MimeType: contentType, MediaType: ticket.MediaType,
-			ChecksumSHA256: fmt.Sprintf("%x", digest.Sum(nil)),
-		}
+		data.Presets[preset] = info
 		file.SetData(data)
 		if err := p.deps.Files.Update(ctx, file.ID, file); err != nil {
 			return err

@@ -61,16 +61,18 @@ type Client interface {
 }
 
 type Files interface {
-	GetByID(context.Context, int64) (host.File, error)
-	GetByIDForUpdate(context.Context, int64) (host.File, error)
-	Update(context.Context, int64, host.File) error
+	GetByID(ctx context.Context, id int64) (host.File, error)
+	GetByIDForUpdate(ctx context.Context, id int64) (host.File, error)
+	Update(ctx context.Context, id int64, file host.File) error
 }
 
 // Worker represents registration and durable enqueue on the worker already
 // owned by the host. The pipeline never starts one.
 type Worker interface {
-	RegisterJobs(...outbox.Job) error
-	PutVersionedUnique(context.Context, string, string, outbox.SchemaVersion, string, time.Time) (outbox.UniquePutResult, error)
+	RegisterJobs(jobs ...outbox.Job) error
+	PutVersionedUnique(
+		ctx context.Context, key, name string, version outbox.SchemaVersion, payload string, at time.Time,
+	) (outbox.UniquePutResult, error)
 }
 
 var _ Worker = (*outbox.Service)(nil)
@@ -94,11 +96,11 @@ type Dependencies struct {
 	// allowlisted field, and disk visibility, and must not use the TUS spool.
 	// Return the resolved application's disk, e.g. storage.From(ctx).Disk(name),
 	// not a lazy storage.Use handle.
-	ResolveDisk func(context.Context, host.File) (*storage.Disk, error)
+	ResolveDisk func(ctx context.Context, file host.File) (*storage.Disk, error)
 	// ActorID maps the durable host owner to its upload actor identity.
 	ActorID func(int64) host.UserID
 	// OnReady optionally notifies the host after the derivative commits.
-	OnReady func(context.Context, host.File)
+	OnReady func(ctx context.Context, file host.File)
 }
 
 type Pipeline struct {

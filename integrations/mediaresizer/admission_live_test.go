@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,9 +19,10 @@ import (
 	"time"
 
 	"github.com/assurrussa/gouploads/host"
-	resizer "github.com/assurrussa/laravel-go-uploads/integrations/mediaresizer"
 	"github.com/assurrussa/outbox/outbox"
 	"go.laravel.com/storage"
+
+	resizer "github.com/assurrussa/laravel-go-uploads/integrations/mediaresizer"
 )
 
 // The endpoint must be an isolated Media Resizer with durable admission,
@@ -68,10 +70,10 @@ func checkAdmissionResponseAndAckLoss(t *testing.T, endpoint, token string) {
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		_ = resp.Body.Close()
 		var submitted struct {
-			JobID outbox.JobID `json:"job_id"`
+			JobID outbox.JobID `json:"job_id"` //nolint:tagliatelle // The processor wire protocol uses snake_case.
 		}
 		if err != nil || json.Unmarshal(body, &submitted) != nil || submitted.JobID.IsZero() {
-			return fmt.Errorf("invalid processor admission")
+			return errors.New("invalid processor admission")
 		}
 		mu.Lock()
 		admissions = append(admissions, submitted.JobID)
@@ -149,9 +151,11 @@ type admissionTestWorker struct {
 	writes int
 }
 
-func (w *admissionTestWorker) PutVersionedUnique(ctx context.Context, key, name string, version outbox.SchemaVersion, payload string, at time.Time) (outbox.UniquePutResult, error) {
+func (w *admissionTestWorker) PutVersionedUnique(
+	ctx context.Context, key, name string, version outbox.SchemaVersion, payload string, at time.Time,
+) (outbox.UniquePutResult, error) {
 	if w.writes > 0 {
-		if w.key != key || w.existingWorker.payload != payload {
+		if w.key != key || w.payload != payload {
 			return outbox.UniquePutResult{}, outbox.ErrIdempotencyConflict
 		}
 		return outbox.UniquePutResult{}, nil

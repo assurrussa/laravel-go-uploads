@@ -1,4 +1,4 @@
-package mediaresizer
+package mediaresizer //nolint:testpackage // Exercises the internal Outbox payload matcher directly.
 
 import "testing"
 

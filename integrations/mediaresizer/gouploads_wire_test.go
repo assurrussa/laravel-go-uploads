@@ -2,7 +2,6 @@ package mediaresizer_test
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -25,17 +24,23 @@ func TestReusableModuleUsesRealGoUploadsWireClient(t *testing.T) {
 				t.Error("missing API token")
 			}
 			var request struct {
-				ID     string               `json:"idempotency_key"`
-				Source struct{ URL string } `json:"source"`
+				ID     string `json:"idempotency_key"` //nolint:tagliatelle // The processor wire protocol uses snake_case.
+				Source struct {
+					URL string `json:"url"`
+				} `json:"source"`
 			}
 			if json.NewDecoder(r.Body).Decode(&request) != nil || request.ID != identity || request.Source.URL == "" {
 				t.Error("invalid admission payload")
 			}
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusAccepted)
-			_, _ = fmt.Fprintf(w, `{"job_id":%q,"status":"queued"}`, id.String())
+			_ = json.NewEncoder(w).Encode(map[string]string{"job_id": id.String(), "status": "queued"})
 		case r.URL.Path == "/jobs/"+id.String():
-			_, _ = fmt.Fprintf(w, `{"job_id":%q,"idempotency_key":%q,"status":"done","artifacts":[{"preset":"web","url":%q,"size":3}]}`,
-				id.String(), identity, "http://"+r.Host+"/artifact")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"job_id": id.String(), "idempotency_key": identity, "status": "done",
+				"artifacts": []map[string]any{{"preset": "web", "url": "http://" + r.Host + "/artifact", "size": 3}},
+			})
 		case r.URL.Path == "/artifact":
 			if r.Header.Get("Authorization") != "" || r.Header.Get("X-API-Token") != "" {
 				t.Error("processor credentials were forwarded to the artifact download")

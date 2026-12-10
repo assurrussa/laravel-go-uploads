@@ -16,12 +16,13 @@ import (
 	"time"
 
 	"github.com/assurrussa/gouploads/host"
-	resizer "github.com/assurrussa/laravel-go-uploads/integrations/mediaresizer"
 	"github.com/assurrussa/outbox/outbox"
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 	"go.laravel.com/crypt"
 	"go.laravel.com/storage"
+
+	resizer "github.com/assurrussa/laravel-go-uploads/integrations/mediaresizer"
 )
 
 const originalKey = "media/video/main.mp4"
@@ -107,7 +108,9 @@ func (c *fixtureClient) Submit(
 func (c *fixtureClient) Poll(context.Context, string, outbox.JobID) (resizer.Job, error) {
 	return resizer.Job{
 		ID: c.id, IdempotencyKey: c.identity, Status: c.status,
-		Artifacts: []resizer.Artifact{{Preset: "compressed", URL: "https://processor.invalid/artifact", Size: int64(len(artifactBytes))}},
+		Artifacts: []resizer.Artifact{
+			{Preset: "compressed", URL: "https://processor.invalid/artifact", Size: int64(len(artifactBytes))},
+		},
 	}, nil
 }
 
@@ -240,7 +243,7 @@ func newFixture(t *testing.T, ctx context.Context, disk *storage.Disk) *fixture 
 		ResolveDisk: func(_ context.Context, file host.File) (*storage.Disk, error) {
 			if file.UserID == nil || *file.UserID != owner ||
 				!strings.HasPrefix(file.GetData().Presets["main"].RelativePath, "media/video/") {
-				return nil, nil
+				return nil, nil //nolint:nilnil // by contract, nil disk skips a file not selected by the host.
 			}
 			return disk, nil
 		},
@@ -275,6 +278,7 @@ func newFixture(t *testing.T, ctx context.Context, disk *storage.Disk) *fixture 
 func (f *fixture) admit(ctx context.Context, actor host.UserID) error {
 	return f.admitAt(ctx, actor, f.files.file.CreatedAt)
 }
+
 func (f *fixture) admitAt(ctx context.Context, actor host.UserID, at time.Time) error {
 	event := f.pipeline.AfterJob(actor)
 	envelope := host.NewAfterProcessPayload(actor, "admin", f.files.file.ID, event.JobName, event.Meta)

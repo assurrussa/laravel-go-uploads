@@ -1,10 +1,12 @@
 package mediaresizer_test
 
 import (
-	"github.com/assurrussa/gouploads/host"
-	resizer "github.com/assurrussa/laravel-go-uploads/integrations/mediaresizer"
 	"testing"
 	"time"
+
+	"github.com/assurrussa/gouploads/host"
+
+	resizer "github.com/assurrussa/laravel-go-uploads/integrations/mediaresizer"
 )
 
 func TestLocalFirstAdmissionAfterSlowUpload(t *testing.T) {

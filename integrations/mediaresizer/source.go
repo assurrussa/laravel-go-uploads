@@ -15,7 +15,9 @@ import (
 // The processor treats Laravel local URLs byte-for-byte when replaying an
 // admission. Anchor the framework URL generator to committed file time; S3
 // keeps its native presign and the processor already recognizes SigV4 GET.
-func signedSource(ctx context.Context, disk *storage.Disk, key string, created time.Time, lifetime time.Duration) (string, error) {
+func signedSource(
+	ctx context.Context, disk *storage.Disk, key string, created time.Time, lifetime time.Duration,
+) (string, error) {
 	app := config.From(ctx).App
 	generator := &urls.Generator{
 		Root: app.URL, Key: app.Key, Now: func() time.Time { return created },

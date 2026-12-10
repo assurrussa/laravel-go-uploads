@@ -11,9 +11,10 @@ import (
 	"time"
 
 	"github.com/assurrussa/gouploads/host"
-	resizer "github.com/assurrussa/laravel-go-uploads/integrations/mediaresizer"
 	"github.com/assurrussa/outbox/outbox"
 	"go.laravel.com/storage"
+
+	resizer "github.com/assurrussa/laravel-go-uploads/integrations/mediaresizer"
 )
 
 type mixedClient struct {
@@ -22,10 +23,7 @@ type mixedClient struct {
 }
 
 func (c *mixedClient) CanonicalSpec(kind string, preset resizer.Preset) ([]byte, error) {
-	return json.Marshal(struct {
-		Kind   string
-		Preset resizer.Preset
-	}{kind, preset})
+	return json.Marshal(map[string]any{"Kind": kind, "Preset": preset})
 }
 
 func (c *mixedClient) Poll(context.Context, string, outbox.JobID) (resizer.Job, error) {
@@ -46,18 +44,23 @@ func TestProfilesShareWorkerAndReplayExistingTickets(t *testing.T) {
 		t.Fatal(err)
 	}
 	actor, owner := host.NewUserID(), int64(42)
-	makeProfile := func(id int64, kind, format string, fileType host.FileType, binary []byte) (*resizer.Pipeline, *memoryFiles, *mixedClient, string) {
+	makeProfile := func(
+		id int64, kind, format string, fileType host.FileType, binary []byte,
+	) (*resizer.Pipeline, *memoryFiles, *mixedClient, string) {
 		key := "media/" + kind + "/original." + format
-		files := &memoryFiles{file: host.File{ID: id, UserID: &owner, FileType: fileType, CreatedAt: time.Now().UTC(),
+		files := &memoryFiles{file: host.File{
+			ID: id, UserID: &owner, FileType: fileType, CreatedAt: time.Now().UTC(),
 			Data: &host.FileData{Presets: map[host.PresetName]host.FilePreset{
 				"main": {PresetName: "main", RelativePath: key, Size: int64(len("original"))},
 			}},
 		}}
 		client := &mixedClient{fixtureClient: fixtureClient{id: outbox.NewJobID()}, binary: binary}
-		profile, err := resizer.New(resizer.Config{Namespace: "mixed", ProcessorIdentity: "test", MediaType: kind,
+		profile, err := resizer.New(resizer.Config{
+			Namespace: "mixed", ProcessorIdentity: "test", MediaType: kind,
 			Preset: resizer.Preset{Name: "compressed", Format: format, Width: 32, Height: 32, Quality: 80},
 			Window: time.Hour, MaxArtifactBytes: 1 << 20,
-		}, resizer.Dependencies{Client: client, Files: files, Transaction: files,
+		}, resizer.Dependencies{
+			Client: client, Files: files, Transaction: files,
 			ResolveDisk: func(context.Context, host.File) (*storage.Disk, error) { return disk, nil },
 			ActorID:     func(int64) host.UserID { return actor },
 		})
@@ -83,11 +86,12 @@ func TestProfilesShareWorkerAndReplayExistingTickets(t *testing.T) {
 	if err := disk.Put(ctx, unprocessedKey, encoded.Bytes()); err != nil {
 		t.Fatal(err)
 	}
-	var tickets []string
+	tickets := make([]string, 0, 2)
 	for i, profile := range []*resizer.Pipeline{photo, video} {
 		event := profile.AfterJob(actor)
 		event.JobName = resizer.AdmissionJob // exercise already persisted legacy jobs
-		payload, err := host.MarshalAfterProcessPayload(host.NewAfterProcessPayload(actor, "admin", int64(i+1), event.JobName, event.Meta))
+		envelope := host.NewAfterProcessPayload(actor, "admin", int64(i+1), event.JobName, event.Meta)
+		payload, err := host.MarshalAfterProcessPayload(envelope)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -110,23 +114,32 @@ func TestProfilesShareWorkerAndReplayExistingTickets(t *testing.T) {
 	if body, err := disk.Get(ctx, unprocessedKey); err != nil || !bytes.Equal(body, encoded.Bytes()) {
 		t.Fatalf("original-only upload changed: %v", err)
 	}
-	for i, check := range []struct {
-		profile *resizer.Pipeline
-		files   *memoryFiles
-		client  *mixedClient
-		key     string
-	}{{photo, photoFiles, photoClient, photoKey}, {video, videoFiles, videoClient, videoKey}} {
-		key, err := check.profile.ReadyDerivative(ctx, check.files.file, check.key)
-		if err != nil || key == "" {
-			t.Fatalf("missing derivative %d: %v", i, err)
-		}
-		derivative, err := disk.Get(ctx, key)
-		if err != nil || !bytes.Equal(derivative, check.client.binary) || check.client.downloads != 1 {
-			t.Fatalf("wrong routed result %d: %v", i, err)
-		}
-		original, err := disk.Get(ctx, check.key)
-		if err != nil || string(original) != "original" {
-			t.Fatalf("original changed: %v", err)
-		}
+	for _, check := range []profileResult{
+		{photo, photoFiles, photoClient, photoKey}, {video, videoFiles, videoClient, videoKey},
+	} {
+		checkProfileResult(t, ctx, disk, check)
+	}
+}
+
+type profileResult struct {
+	profile *resizer.Pipeline
+	files   *memoryFiles
+	client  *mixedClient
+	key     string
+}
+
+func checkProfileResult(t *testing.T, ctx context.Context, disk *storage.Disk, check profileResult) {
+	t.Helper()
+	key, err := check.profile.ReadyDerivative(ctx, check.files.file, check.key)
+	if err != nil || key == "" {
+		t.Fatalf("missing derivative for %q: %v", check.key, err)
+	}
+	derivative, err := disk.Get(ctx, key)
+	if err != nil || !bytes.Equal(derivative, check.client.binary) || check.client.downloads != 1 {
+		t.Fatalf("wrong routed result for %q: %v", check.key, err)
+	}
+	original, err := disk.Get(ctx, check.key)
+	if err != nil || string(original) != "original" {
+		t.Fatalf("original changed: %v", err)
 	}
 }

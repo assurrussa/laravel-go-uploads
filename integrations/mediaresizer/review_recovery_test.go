@@ -11,9 +11,10 @@ import (
 	"time"
 
 	"github.com/assurrussa/gouploads/host"
-	resizer "github.com/assurrussa/laravel-go-uploads/integrations/mediaresizer"
 	"github.com/assurrussa/outbox/outbox"
 	"go.laravel.com/storage"
+
+	resizer "github.com/assurrussa/laravel-go-uploads/integrations/mediaresizer"
 )
 
 type recoveryClient struct {
@@ -99,40 +100,46 @@ func newRecoveryFixture(t *testing.T, ctx context.Context, disk *storage.Disk) (
 func TestArtifactTransactionReplaysVerifiedBytes(t *testing.T) {
 	for _, winner := range []bool{false, true} {
 		t.Run(fmt.Sprint("concurrent_winner=", winner), func(t *testing.T) {
-			ctx, disk, _ := privateDisk(t)
-			f, _, tx := newRecoveryFixture(t, ctx, disk)
-			tx.concurrentWinner = winner
-			if err := f.admit(ctx, f.actor); err != nil {
-				t.Fatal(err)
-			}
-			if err := f.poll(ctx); err != nil {
-				t.Fatal(err)
-			}
-			key, err := f.pipeline.ReadyDerivative(ctx, f.files.file, originalKey)
-			if err != nil || key == "" || tx.replays != 1 {
-				t.Fatalf("key=%q, replays=%d, err=%v", key, tx.replays, err)
-			}
-			stored, err := disk.Get(ctx, key)
-			if err != nil || !bytes.Equal(stored, artifactBytes) {
-				t.Fatalf("written derivative differs from verified bytes: %v; size=%d", err, len(stored))
-			}
-			for _, preset := range f.files.file.GetData().Presets {
-				if preset.RelativePath == key && (preset.Size != int64(len(stored)) || preset.ChecksumSHA256 != fmt.Sprintf("%x", sha256.Sum256(stored))) {
-					t.Fatal("committed size or SHA differs from disk contents")
-				}
-			}
-			original, err := disk.Get(ctx, originalKey)
-			if err != nil || string(original) != "original" {
-				t.Fatalf("original changed: %v", err)
-			}
-			want := 1
-			if winner {
-				want = 0 // A no-op retry must not report a stale first callback.
-			}
-			if f.ready != want || f.client.downloads != 1 {
-				t.Fatalf("ready=%d (want %d), downloads=%d", f.ready, want, f.client.downloads)
-			}
+			checkArtifactTransactionReplay(t, winner)
 		})
+	}
+}
+
+func checkArtifactTransactionReplay(t *testing.T, winner bool) {
+	t.Helper()
+	ctx, disk, _ := privateDisk(t)
+	f, _, tx := newRecoveryFixture(t, ctx, disk)
+	tx.concurrentWinner = winner
+	if err := f.admit(ctx, f.actor); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	key, err := f.pipeline.ReadyDerivative(ctx, f.files.file, originalKey)
+	if err != nil || key == "" || tx.replays != 1 {
+		t.Fatalf("key=%q, replays=%d, err=%v", key, tx.replays, err)
+	}
+	stored, err := disk.Get(ctx, key)
+	if err != nil || !bytes.Equal(stored, artifactBytes) {
+		t.Fatalf("written derivative differs from verified bytes: %v; size=%d", err, len(stored))
+	}
+	for _, preset := range f.files.file.GetData().Presets {
+		if preset.RelativePath == key &&
+			(preset.Size != int64(len(stored)) || preset.ChecksumSHA256 != fmt.Sprintf("%x", sha256.Sum256(stored))) {
+			t.Fatal("committed size or SHA differs from disk contents")
+		}
+	}
+	original, err := disk.Get(ctx, originalKey)
+	if err != nil || string(original) != "original" {
+		t.Fatalf("original changed: %v", err)
+	}
+	want := 1
+	if winner {
+		want = 0 // A no-op retry must not report a stale first callback.
+	}
+	if f.ready != want || f.client.downloads != 1 {
+		t.Fatalf("ready=%d (want %d), downloads=%d", f.ready, want, f.client.downloads)
 	}
 }
 
