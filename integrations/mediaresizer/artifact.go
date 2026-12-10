@@ -196,11 +196,15 @@ func (p *Pipeline) ReadyDerivative(ctx context.Context, file host.File, original
 	if err != nil || key == "" || key != original {
 		return "", err
 	}
+	return p.readyDerivativeForKey(file, key), nil
+}
+
+func (p *Pipeline) readyDerivativeForKey(file host.File, key string) string {
 	cfg := p.config
 	name, output := derivativeKey(key, p.identity(file.ID, key), cfg.Preset.Format)
 	preset := file.GetData().Presets[host.PresetName(name)]
 	if !committedDerivative(preset, name, output, artifactType(cfg.Preset.Format), cfg.MediaType) {
-		return "", nil
+		return ""
 	}
-	return output, nil
+	return output
 }

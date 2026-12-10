@@ -72,8 +72,19 @@ func newRecoveryFixture(t *testing.T, ctx context.Context, disk *storage.Disk) (
 	f := newFixture(t, ctx, disk)
 	client := &recoveryClient{fixtureClient: f.client}
 	tx := &replayArtifactTx{files: f.files}
+	f.pipeline = recoveryProfile(t, disk, f, client, tx, "host")
+	if err := f.pipeline.Register(f.worker); err != nil {
+		t.Fatal(err)
+	}
+	return f, client, tx
+}
+
+func recoveryProfile(
+	t *testing.T, disk *storage.Disk, f *fixture, client *recoveryClient, tx *replayArtifactTx, namespace string,
+) *resizer.Pipeline {
+	t.Helper()
 	pipeline, err := resizer.New(resizer.Config{
-		Namespace: "host", ProcessorIdentity: "https://processor.invalid", MediaType: "video",
+		Namespace: namespace, ProcessorIdentity: "https://processor.invalid", MediaType: "video",
 		Preset:           resizer.Preset{Name: "compressed", Format: "mp4", Width: 32, Height: 32, Quality: 80},
 		MaxArtifactBytes: 1000, Window: time.Hour,
 	}, resizer.Dependencies{
@@ -90,11 +101,7 @@ func newRecoveryFixture(t *testing.T, ctx context.Context, disk *storage.Disk) (
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.pipeline = pipeline
-	if err := f.pipeline.Register(f.worker); err != nil {
-		t.Fatal(err)
-	}
-	return f, client, tx
+	return pipeline
 }
 
 func TestArtifactTransactionReplaysVerifiedBytes(t *testing.T) {
@@ -207,5 +214,66 @@ func TestExpiredAdmissionDoesNotSubmitOrSchedulePoll(t *testing.T) {
 	}
 	if f.client.submitted != 0 || f.worker.payload != "" {
 		t.Fatalf("expired admission triggered side effects: submit=%d continuation=%t", f.client.submitted, f.worker.payload != "")
+	}
+}
+
+func TestReviewAdmissionReplayAfterCommittedOutput(t *testing.T) {
+	for _, expired := range []bool{false, true} {
+		t.Run(fmt.Sprint("expired=", expired), func(t *testing.T) {
+			ctx, disk, _ := privateDisk(t)
+			f, _, _ := newRecoveryFixture(t, ctx, disk)
+			if err := f.admit(ctx, f.actor); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.poll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if key, err := f.pipeline.ReadyDerivative(ctx, f.files.file, originalKey); err != nil || key == "" {
+				t.Fatalf("fixture has no committed derivative: key=%q err=%v", key, err)
+			}
+			at := f.files.file.CreatedAt
+			if expired {
+				at = at.Add(-48 * time.Hour)
+			}
+			f.worker.payload = ""
+			err := f.admitAt(ctx, f.actor, at)
+			if err != nil || f.client.submitted != 1 || f.worker.payload != "" {
+				t.Fatalf("replay after committed output: err=%v submits=%d continuation=%t", err, f.client.submitted, f.worker.payload != "")
+			}
+		})
+	}
+}
+
+func TestAdmissionDoesNotReuseAnotherProfilesDerivative(t *testing.T) {
+	ctx, disk, _ := privateDisk(t)
+	f, client, tx := newRecoveryFixture(t, ctx, disk)
+	if err := f.admit(ctx, f.actor); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	previousIdentity := f.client.identity
+	if key := resizer.FindReadyDerivative(f.files.file, originalKey, "video", "mp4"); key == "" {
+		t.Fatal("fixture has no same-format committed derivative")
+	}
+
+	other := recoveryProfile(t, disk, f, client, tx, "other")
+	f.worker = &existingWorker{jobs: make(map[string]outbox.Job)}
+	if err := resizer.RegisterProfiles(f.worker, f.pipeline, other); err != nil {
+		t.Fatal(err)
+	}
+	f.pipeline = other
+	if err := f.admitAt(ctx, f.actor, f.files.file.CreatedAt.Add(-48*time.Hour)); err == nil {
+		t.Fatal("another profile's copy acknowledged an expired admission")
+	}
+	if f.client.submitted != 1 || f.worker.payload != "" {
+		t.Fatal("expired admission triggered a submission or continuation")
+	}
+	if err := f.admit(ctx, f.actor); err != nil {
+		t.Fatal(err)
+	}
+	if f.client.submitted != 2 || f.client.identity == previousIdentity || f.worker.payload == "" {
+		t.Fatal("the other profile did not submit and schedule its own processing")
 	}
 }
