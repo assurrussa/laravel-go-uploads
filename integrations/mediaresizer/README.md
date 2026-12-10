@@ -28,14 +28,21 @@ Resizer instance with `MEDIA_ADMISSION_ENABLED=true`, a shared durable admission
 store, and authentication with a stable token ID. Retain admission records at
 least through the retry horizon and keep the token ID stable while jobs are
 pending. Without these conditions, a lost response can result in duplicate
-remote work even though the local continuation key is unique. Laravel local URLs use an expiry anchored to
-the original file's creation time, so a retry reproduces the same signed URL
-without putting it in Outbox. A delayed first admission can miss this bounded
-source window; the original is still available. `Window` is the total time
-from the original’s creation to completion, not a fresh budget for each
-attempt. Private S3 disks keep native
-SigV4 presigning. Drain any already-submitted jobs before changing signing
-configuration or replacing a previous implementation. It polls in bounded Outbox continuations, verifies
+remote work even though the local continuation key is unique. For new uploads, the finalizer supplies an immutable completion
+time in its generated after-job. Laravel local URLs are anchored to that time,
+not the start of the upload: retries preserve the same signed URL without
+persisting it. The local source window is capped at 15 minutes from
+finalization; a worker delayed beyond that window cannot read the source, but
+the original remains available. Private S3 disks keep native SigV4 presigning.
+
+The same worker registers a distinct admission job for this finalization
+contract. Stop or upgrade every original-finalization worker before
+activating the updated field strategy, then register the new handler before
+creating its jobs. An older original finalizer can enqueue the new admission name without the required time, so a rolling start alone is not safe. Legacy admission
+jobs use the previous signing and continuation bytes even if their envelopes
+have an additional timestamp, and previously queued poll jobs still run.
+Do not regenerate an existing upload's follow-up under the new job name.
+Drain in-flight jobs before changing signing configuration. It polls in bounded Outbox continuations, verifies
 and spools artifacts before taking a row lock, then reserves and commits the
 derivative on the same disk without overwriting the original. Publication
 hooks receive metadata only after commit. The application owns permissions,

@@ -76,7 +76,7 @@ func TestProfilesShareWorkerAndReplayExistingTickets(t *testing.T) {
 	if err := resizer.RegisterProfiles(worker, photo, photo); err == nil || len(worker.jobs) != 0 {
 		t.Fatal("duplicate profiles must fail before worker registration")
 	}
-	if err := resizer.RegisterProfiles(worker, photo, video); err != nil || len(worker.jobs) != 2 {
+	if err := resizer.RegisterProfiles(worker, photo, video); err != nil || len(worker.jobs) != 3 {
 		t.Fatalf("expected one pair: %v", err)
 	}
 	const unprocessedKey = "media/original-only.png"
@@ -86,6 +86,7 @@ func TestProfilesShareWorkerAndReplayExistingTickets(t *testing.T) {
 	var tickets []string
 	for i, profile := range []*resizer.Pipeline{photo, video} {
 		event := profile.AfterJob(actor)
+		event.JobName = resizer.AdmissionJob // exercise already persisted legacy jobs
 		payload, err := host.MarshalAfterProcessPayload(host.NewAfterProcessPayload(actor, "admin", int64(i+1), event.JobName, event.Meta))
 		if err != nil {
 			t.Fatal(err)

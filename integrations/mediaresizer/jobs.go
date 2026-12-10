@@ -26,15 +26,21 @@ type ticket struct {
 
 type admission struct {
 	outbox.DefaultJob
-	profiles map[string]*Pipeline
-	worker   Worker
+	profiles       map[string]*Pipeline
+	worker         Worker
+	useFinalizedAt bool
 }
 
-func (*admission) Name() string { return AdmissionJob }
+func (a *admission) Name() string {
+	if a.useFinalizedAt {
+		return finalizedAdmissionJob
+	}
+	return AdmissionJob
+}
 
 func (a *admission) Handle(ctx context.Context, payload string) error {
 	event, err := host.UnmarshalAfterProcessPayload(payload)
-	if err != nil || event.FileID <= 0 || event.UserID.IsZero() || event.EventType != AdmissionJob {
+	if err != nil || event.FileID <= 0 || event.UserID.IsZero() || event.EventType != a.Name() {
 		return errors.New("invalid media after-job")
 	}
 	version, _ := event.Meta["profileVersion"].(string)
@@ -49,16 +55,23 @@ func (a *admission) Handle(ctx context.Context, payload string) error {
 	if file.ID != event.FileID || file.UserID == nil || *file.UserID <= 0 || profile.deps.ActorID(*file.UserID) != event.UserID {
 		return errors.New("media after-job is not bound to the committed file")
 	}
-	return a.submit(ctx, profile, file)
+	anchor := file.CreatedAt.UTC()
+	if a.useFinalizedAt {
+		if event.FinalizedAt == nil || event.FinalizedAt.IsZero() {
+			return outbox.Permanent(errors.New("missing or invalid original finalization time"))
+		}
+		anchor = event.FinalizedAt.UTC()
+	}
+	return a.submit(ctx, profile, file, anchor)
 }
 
-func (a *admission) submit(ctx context.Context, profile *Pipeline, file host.File) error {
+func (a *admission) submit(ctx context.Context, profile *Pipeline, file host.File, anchor time.Time) error {
 	disk, key, err := profile.original(ctx, file)
 	if err != nil || disk == nil {
 		return err
 	}
 	cfg := profile.config
-	created := file.CreatedAt.UTC()
+	created := anchor
 	deadline := created.Add(cfg.Window)
 	if created.IsZero() || !created.Before(deadline) {
 		return errors.New("invalid media poll schedule")

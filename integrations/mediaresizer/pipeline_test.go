@@ -266,15 +266,20 @@ func newFixture(t *testing.T, ctx context.Context, disk *storage.Disk) *fixture 
 	if err := disk.Put(ctx, originalKey, []byte("original")); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.pipeline.Register(f.worker); err != nil || len(f.worker.jobs) != 2 {
+	if err := f.pipeline.Register(f.worker); err != nil || len(f.worker.jobs) != 3 {
 		t.Fatalf("both handlers must use the supplied registry: %v", err)
 	}
 	return f
 }
 
 func (f *fixture) admit(ctx context.Context, actor host.UserID) error {
+	return f.admitAt(ctx, actor, f.files.file.CreatedAt)
+}
+func (f *fixture) admitAt(ctx context.Context, actor host.UserID, at time.Time) error {
 	event := f.pipeline.AfterJob(actor)
-	payload, err := host.MarshalAfterProcessPayload(host.NewAfterProcessPayload(actor, "admin", f.files.file.ID, event.JobName, event.Meta))
+	envelope := host.NewAfterProcessPayload(actor, "admin", f.files.file.ID, event.JobName, event.Meta)
+	envelope.FinalizedAt = &at
+	payload, err := host.MarshalAfterProcessPayload(envelope)
 	if err != nil {
 		return err
 	}

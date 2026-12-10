@@ -49,7 +49,7 @@ func TestJobStateIgnoresMalformedDatabasePayloads(t *testing.T) {
 			requireJobState(t, ctx, writer, active, failed, "")
 			statusInsert(t, ctx, failed, resizer.PollJob, `{"fileId":42}`)
 			requireJobState(t, ctx, writer, active, failed, resizer.JobFailed)
-			statusInsert(t, ctx, active, resizer.AdmissionJob, `{"fileId":"\u0034\u0032"}`)
+			statusInsert(t, ctx, active, "starter.media.admit.finalized", `{"fileId":"\u0034\u0032"}`)
 			requireJobState(t, ctx, writer, active, failed, resizer.JobPending)
 		})
 	}

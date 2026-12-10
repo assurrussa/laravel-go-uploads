@@ -19,8 +19,9 @@ import (
 
 // Legacy job names stay unchanged so existing continuations can be replayed.
 const (
-	AdmissionJob = "starter.media.admit"
-	PollJob      = "starter.media.poll"
+	AdmissionJob          = "starter.media.admit"
+	finalizedAdmissionJob = "starter.media.admit.finalized"
+	PollJob               = "starter.media.poll"
 )
 
 // Preset is the subset of processor settings used by this pipeline.
@@ -158,7 +159,7 @@ func (p *Pipeline) ProfileVersion() string { return p.version }
 // upload field and explicitly enables this processing profile.
 func (p *Pipeline) AfterJob(actor host.UserID) host.FileEventAfterJob {
 	return host.FileEventAfterJob{
-		JobName: AdmissionJob, UserID: actor, Meta: map[string]any{"profileVersion": p.version},
+		JobName: finalizedAdmissionJob, UserID: actor, Meta: map[string]any{"profileVersion": p.version},
 	}
 }
 
@@ -193,7 +194,11 @@ func RegisterProfiles(worker Worker, profiles ...*Pipeline) error {
 		strategies[strategy] = true
 		byVersion[profile.version] = profile
 	}
-	return worker.RegisterJobs(&admission{profiles: byVersion, worker: worker}, &poll{profiles: byVersion})
+	return worker.RegisterJobs(
+		&admission{profiles: byVersion, worker: worker},
+		&admission{profiles: byVersion, worker: worker, useFinalizedAt: true},
+		&poll{profiles: byVersion},
+	)
 }
 
 // original accepts only the current finalized original on a host-approved
