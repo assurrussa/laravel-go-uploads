@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"time"
 
-	gologger "github.com/assurrussa/gologger"
 	"github.com/assurrussa/gouploads/backends/sqluploads"
 	"github.com/assurrussa/gouploads/host"
 	outboxmigrations "github.com/assurrussa/outbox/backends/pgsql/migrations"
@@ -194,7 +193,7 @@ func localStorage(root string) host.StorageConfig {
 
 func mountUploads(
 	uploader *host.UploadService, files host.FileRepository, store host.TusStore,
-	worker *outbox.Service, logger gologger.Logger, prefix string,
+	worker *outbox.Service, logger host.Logger, prefix string,
 ) (*uploads, error) {
 	handler := host.NewUploadHandlerWithPolicy(uploader, files, store, logger,
 		laraveluploads.SessionActor(func(_ context.Context, u *user) (host.UploadContext, error) {

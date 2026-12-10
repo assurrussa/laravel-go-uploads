@@ -3,9 +3,8 @@ module github.com/assurrussa/laravel-go-uploads
 go 1.27.4
 
 require (
-	github.com/assurrussa/gologger v0.1.0
-	github.com/assurrussa/gouploads v0.16.0
-	github.com/assurrussa/gouploads/backends v0.1.0
+	github.com/assurrussa/gouploads v0.17.0
+	github.com/assurrussa/gouploads/backends v0.2.0
 	github.com/assurrussa/outbox v0.17.0
 	github.com/assurrussa/outbox/backends/mysql v0.17.2
 	github.com/assurrussa/outbox/backends/pgsql v0.17.2
@@ -36,7 +35,6 @@ require (
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
-	github.com/fatih/color v1.19.0 // indirect
 	github.com/gabriel-vasile/mimetype v1.4.16 // indirect
 	github.com/georgysavva/scany/v2 v2.1.4 // indirect
 	github.com/gertd/go-pluralize v0.2.1 // indirect
