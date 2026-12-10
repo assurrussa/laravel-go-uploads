@@ -91,6 +91,8 @@ type Dependencies struct {
 	// ResolveDisk maps only authoritative finalized files to the correct
 	// private Laravel disk. It must check the original's owner/key prefix,
 	// allowlisted field, and disk visibility, and must not use the TUS spool.
+	// Return the resolved application's disk, e.g. storage.From(ctx).Disk(name),
+	// not a lazy storage.Use handle.
 	ResolveDisk func(context.Context, host.File) (*storage.Disk, error)
 	// ActorID maps the durable host owner to its upload actor identity.
 	ActorID func(int64) host.UserID

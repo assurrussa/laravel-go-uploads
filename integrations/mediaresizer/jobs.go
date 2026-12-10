@@ -61,7 +61,7 @@ func (a *admission) submit(ctx context.Context, file host.File) error {
 		return errors.New("invalid media poll schedule")
 	}
 	identity := a.p.identity(file.ID, key)
-	source, err := disk.TemporaryURL(ctx, key, 15*time.Minute)
+	source, err := signedSource(ctx, disk, key, created, min(cfg.Window, 15*time.Minute))
 	if err != nil {
 		return errors.New("sign private media source")
 	}

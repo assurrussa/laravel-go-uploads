@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -155,6 +156,29 @@ func TestPipelineUsesOneExistingWorkerAndPrivateDisk(t *testing.T) {
 	if err := f.poll(ctx); err != nil || f.client.downloads != 1 || f.ready != 1 {
 		t.Fatalf("retry downloaded again or re-notified: downloads=%d, ready=%d, err=%v", f.client.downloads, f.ready, err)
 	}
+}
+
+func TestLocalAdmissionReplayKeepsSignedSource(t *testing.T) {
+	ctx, disk, server := privateDisk(t)
+	f := newFixture(t, ctx, disk)
+	if err := f.admit(ctx, f.actor); err != nil {
+		t.Fatal(err)
+	}
+	firstURL, firstIdentity := f.client.source, f.client.identity
+	signed, err := url.Parse(firstURL)
+	if err != nil || signed.Query().Get("expires") != strconv.FormatInt(f.files.file.CreatedAt.Add(15*time.Minute).Unix(), 10) {
+		t.Fatalf("source did not use the committed file time: %v", err)
+	}
+	// The framework's relative TTL would produce a different URL on the
+	// next second even though this is the very same original and job.
+	time.Sleep(1100 * time.Millisecond)
+	if err := f.admit(ctx, f.actor); err != nil {
+		t.Fatal(err)
+	}
+	if firstURL != f.client.source || firstIdentity != f.client.identity {
+		t.Fatal("admission retry changed the signed source or identity")
+	}
+	f.checkSource(t, server)
 }
 
 func TestPipelineRejectsWrongActorAndReplacement(t *testing.T) {

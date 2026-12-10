@@ -21,7 +21,12 @@ Applications that keep only originals do not import this module.
    derivative on an authorized file. Use `JobState` with existing Outbox tables.
 
 The pipeline signs only the canonical final Laravel disk key and submits a
-stable idempotency identity. It polls in bounded Outbox continuations, verifies
+stable idempotency identity. Laravel local URLs use an expiry anchored to
+the original file's creation time, so a retry reproduces the same signed URL
+without putting it in Outbox. A delayed first admission can miss this bounded
+source window; the original is still available. Private S3 disks keep native
+SigV4 presigning. Drain any already-submitted jobs before changing signing
+configuration or replacing a previous implementation. It polls in bounded Outbox continuations, verifies
 and spools artifacts before taking a row lock, then reserves and commits the
 derivative on the same disk without overwriting the original. Publication
 hooks receive metadata only after commit. The application owns permissions,
