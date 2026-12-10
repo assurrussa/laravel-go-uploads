@@ -9,6 +9,12 @@ pinned GoUploads core and SQL-backend modules, with no dependency on Flint.
 go get github.com/assurrussa/laravel-go-uploads/drivers/gouploads@v0.1.0
 ```
 
+## Optional Media Resizer integration
+
+Use the separate [Laravel Go Media Resizer module](integrations/mediaresizer)
+to produce derivatives on the host's private disks with its existing Outbox
+worker. Ordinary uploads do not import the module. Flint is not required.
+
 ## Connect to an existing host
 
 1. Add the usual Laravel `auth.Session[models.User]{}` to Web middleware.
