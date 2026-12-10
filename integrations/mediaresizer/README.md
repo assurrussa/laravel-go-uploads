@@ -107,6 +107,5 @@ ticket JSON, strategy version and derivative key format are preserved. For photo
 select one profile per original through that profile’s `AfterJob`. Do not
 register the old handlers alongside these handlers.
 
-This module uses the public GoUploads host API after #35 and #36. It does
-not import Flint or require a logging driver. The GoUploads dependency uses a
-public commit until the next stable GoUploads tag is available.
+This module uses the public host API from GoUploads v0.17.0. It does
+not import Flint or require a logging driver.

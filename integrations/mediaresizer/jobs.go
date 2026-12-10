@@ -70,6 +70,9 @@ func (a *admission) submit(ctx context.Context, profile *Pipeline, file host.Fil
 	if err != nil || disk == nil {
 		return err
 	}
+	if profile.readyDerivativeForKey(file, key) != "" {
+		return nil
+	}
 	cfg := profile.config
 	created := anchor
 	deadline := created.Add(cfg.Window)
