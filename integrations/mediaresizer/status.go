@@ -2,6 +2,7 @@ package mediaresizer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"path"
@@ -53,13 +54,27 @@ func JobState(ctx context.Context, writer *db.DB, activeTable, failedTable strin
 	if writer == nil || activeTable == "" || failedTable == "" || fileID <= 0 {
 		return "", errors.New("invalid media processing status source")
 	}
+	ctx = db.Writer(ctx)
 	identifier := strconv.FormatInt(fileID, 10)
 	exists := func(table string) (bool, error) {
 		query := db.Table(table).On(writer).WhereIn("name", []string{AdmissionJob, PollJob})
 		switch writer.Dialect() {
 		case db.Postgres:
-			query = query.WhereRaw("(CASE WHEN name IN (?, ?) THEN CAST(payload AS jsonb) ->> 'fileId' END) = ?",
-				AdmissionJob, PollJob, identifier)
+			// Outbox payloads are text and may contain invalid JSON even for
+			// recognized media job names. PostgreSQL 15 and older have no
+			// portable safe JSON cast. Narrow the stream before parsing in Go.
+			// A matching JSON ID either contains the decimal digits literally
+			// or escapes one or more digits as a Unicode sequence.
+			query = query.WhereRaw("(strpos(payload, ?) > 0 OR strpos(payload, ?) > 0)", identifier, "\\u")
+			for row, err := range query.Select("payload").Cursor[struct{ Payload string }](ctx) {
+				if err != nil {
+					return false, err
+				}
+				if payloadHasFileID(row.Payload, identifier) {
+					return true, nil
+				}
+			}
+			return false, nil
 		case db.MySQL:
 			query = query.WhereRaw(
 				"JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(payload) THEN payload ELSE '{}' END, '$.fileId')) = ?",
@@ -84,4 +99,19 @@ func JobState(ctx context.Context, writer *db.DB, activeTable, failedTable strin
 		return JobFailed, nil
 	}
 	return "", nil
+}
+
+// The real job uses a decimal JSON integer; retain compatibility with
+// canonical string IDs as PostgreSQL's previous ->> lookup also matched them.
+func payloadHasFileID(payload, id string) bool {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(payload), &fields); err != nil {
+		return false
+	}
+	value := fields["fileId"]
+	if string(value) == id {
+		return true
+	}
+	var text string
+	return len(value) != 0 && value[0] == '"' && json.Unmarshal(value, &text) == nil && text == id
 }

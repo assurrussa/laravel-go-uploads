@@ -37,3 +37,11 @@
   original-only and opt-in modes, and verify the consuming Flint starter on React/Vue,
   SQLite/PostgreSQL/MySQL, and the private local/S3 disks. A final dependency check must
   resolve the published module without a local replace; a scratch test is not a release.
+- The same worker must support host-selected image and video profiles while
+  original-only uploads remain independent. Test interleaved jobs across a
+  restart without changing previously queued ticket bytes or derivative keys.
+- Test retry of the transaction callback, replay after a successful commit
+  with the processor unavailable, no remote submit after the processing window,
+  and malformed Outbox rows on SQLite, PostgreSQL and MySQL. The real processor
+  must use durable admission with stable token identity. Verify lost POST reply
+  and lost admission ACK separately before calling the integration ready.

@@ -26,8 +26,8 @@ type ticket struct {
 
 type admission struct {
 	outbox.DefaultJob
-	p      *Pipeline
-	worker Worker
+	profiles map[string]*Pipeline
+	worker   Worker
 }
 
 func (*admission) Name() string { return AdmissionJob }
@@ -37,35 +37,41 @@ func (a *admission) Handle(ctx context.Context, payload string) error {
 	if err != nil || event.FileID <= 0 || event.UserID.IsZero() || event.EventType != AdmissionJob {
 		return errors.New("invalid media after-job")
 	}
-	if event.Meta["profileVersion"] != a.p.version {
+	version, _ := event.Meta["profileVersion"].(string)
+	profile := a.profiles[version]
+	if profile == nil {
 		return errors.New("media processing profile is no longer configured")
 	}
-	file, err := a.p.deps.Files.GetByID(ctx, event.FileID)
+	file, err := profile.deps.Files.GetByID(ctx, event.FileID)
 	if err != nil || file.ID == 0 {
 		return err
 	}
-	if file.ID != event.FileID || file.UserID == nil || *file.UserID <= 0 || a.p.deps.ActorID(*file.UserID) != event.UserID {
+	if file.ID != event.FileID || file.UserID == nil || *file.UserID <= 0 || profile.deps.ActorID(*file.UserID) != event.UserID {
 		return errors.New("media after-job is not bound to the committed file")
 	}
-	return a.submit(ctx, file)
+	return a.submit(ctx, profile, file)
 }
 
-func (a *admission) submit(ctx context.Context, file host.File) error {
-	disk, key, err := a.p.original(ctx, file)
+func (a *admission) submit(ctx context.Context, profile *Pipeline, file host.File) error {
+	disk, key, err := profile.original(ctx, file)
 	if err != nil || disk == nil {
 		return err
 	}
-	cfg := a.p.config
+	cfg := profile.config
 	created := file.CreatedAt.UTC()
-	if created.IsZero() || !created.Before(created.Add(cfg.Window)) {
+	deadline := created.Add(cfg.Window)
+	if created.IsZero() || !created.Before(deadline) {
 		return errors.New("invalid media poll schedule")
 	}
-	identity := a.p.identity(file.ID, key)
+	if !time.Now().Before(deadline) {
+		return noArtifact()
+	}
+	identity := profile.identity(file.ID, key)
 	source, err := signedSource(ctx, disk, key, created, min(cfg.Window, 15*time.Minute))
 	if err != nil {
 		return errors.New("sign private media source")
 	}
-	job, err := a.p.deps.Client.Submit(ctx, cfg.MediaType, identity, source, cfg.Preset)
+	job, err := profile.deps.Client.Submit(ctx, cfg.MediaType, identity, source, cfg.Preset)
 	if err != nil {
 		return err
 	}
@@ -74,7 +80,7 @@ func (a *admission) submit(ctx context.Context, file host.File) error {
 	}
 	t := ticket{
 		FileID: file.ID, Job: job, IdempotencyKey: identity, MediaType: cfg.MediaType, Profile: cfg.Preset.Name,
-		SourceKey: key, OutputFormat: cfg.Preset.Format, ReadyAt: created, Deadline: created.Add(cfg.Window),
+		SourceKey: key, OutputFormat: cfg.Preset.Format, ReadyAt: created, Deadline: deadline,
 	}
 	data, err := json.Marshal(t)
 	if err != nil {
@@ -86,7 +92,7 @@ func (a *admission) submit(ctx context.Context, file host.File) error {
 
 type poll struct {
 	outbox.DefaultJob
-	p *Pipeline
+	profiles map[string]*Pipeline
 }
 
 func (*poll) Name() string { return PollJob }
@@ -95,17 +101,42 @@ func (*poll) ExecutionTimeout() time.Duration { return 2 * time.Minute }
 
 func (p *poll) Handle(ctx context.Context, payload string) error {
 	var t ticket
-	cfg := p.p.config
 	if err := json.Unmarshal([]byte(payload), &t); err != nil || t.FileID <= 0 || t.Job.IsZero() ||
-		t.Deadline.IsZero() || t.IdempotencyKey == "" || t.SourceKey == "" || t.Profile != cfg.Preset.Name ||
-		t.MediaType != cfg.MediaType || t.OutputFormat != cfg.Preset.Format || t.IdempotencyKey != p.p.identity(t.FileID, t.SourceKey) {
+		t.Deadline.IsZero() || t.IdempotencyKey == "" || t.SourceKey == "" {
 		return errors.New("invalid media poll ticket")
+	}
+	// Keep the old ticket bytes unchanged: a retry against an already queued
+	// continuation must supply exactly the original payload to the Outbox.
+	var profile *Pipeline
+	for _, candidate := range p.profiles {
+		cfg := candidate.config
+		if t.Profile == cfg.Preset.Name && t.MediaType == cfg.MediaType && t.OutputFormat == cfg.Preset.Format &&
+			t.IdempotencyKey == candidate.identity(t.FileID, t.SourceKey) {
+			profile = candidate
+			break
+		}
+	}
+	if profile == nil {
+		return errors.New("media poll ticket has no configured profile")
+	}
+	file, err := profile.deps.Files.GetByID(ctx, t.FileID)
+	if err != nil {
+		return err
+	}
+	if file.ID == t.FileID {
+		key, err := profile.ReadyDerivative(ctx, file, t.SourceKey)
+		if err != nil {
+			return err
+		}
+		if key != "" {
+			return nil
+		}
 	}
 	now := time.Now()
 	if !now.Before(t.Deadline) {
 		return noArtifact()
 	}
-	job, err := p.p.deps.Client.Poll(ctx, t.MediaType, t.Job)
+	job, err := profile.deps.Client.Poll(ctx, t.MediaType, t.Job)
 	if err != nil {
 		return err
 	}
@@ -116,7 +147,7 @@ func (p *poll) Handle(ctx context.Context, payload string) error {
 	case "done":
 		for _, artifact := range job.Artifacts {
 			if artifact.Preset == t.Profile && artifact.URL != "" {
-				return p.p.save(ctx, t, artifact)
+				return profile.save(ctx, t, artifact)
 			}
 		}
 		return noArtifact()

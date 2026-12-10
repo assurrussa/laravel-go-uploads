@@ -162,13 +162,38 @@ func (p *Pipeline) AfterJob(actor host.UserID) host.FileEventAfterJob {
 	}
 }
 
-// Register adds handlers to the host's existing Outbox. This implementation
-// has one configured profile per worker registry.
+// Register adds the handlers for a single profile. To enable multiple
+// profiles, register them together on the same worker with RegisterProfiles.
 func (p *Pipeline) Register(worker Worker) error {
-	if worker == nil {
-		return errors.New("existing media Outbox worker is required")
+	return RegisterProfiles(worker, p)
+}
+
+// RegisterProfiles installs one job pair on the existing worker. The host
+// chooses exactly one of these profiles when it attaches an AfterJob.
+func RegisterProfiles(worker Worker, profiles ...*Pipeline) error {
+	if worker == nil || len(profiles) == 0 {
+		return errors.New("existing media Outbox worker and at least one profile are required")
 	}
-	return worker.RegisterJobs(&admission{p: p, worker: worker}, &poll{p: p})
+	byVersion := make(map[string]*Pipeline, len(profiles))
+	strategies := make(map[string]bool, len(profiles))
+	for _, profile := range profiles {
+		if profile == nil || profile.version == "" {
+			return errors.New("invalid configured media profile")
+		}
+		if _, exists := byVersion[profile.version]; exists {
+			return errors.New("duplicate configured media profile")
+		}
+		// Identity (and the durable poll key) deliberately excludes runtime
+		// budgets and endpoint details. Don't allow two profiles that would
+		// write the same continuation key for the same original.
+		strategy := profile.identity(0, "")
+		if strategies[strategy] {
+			return errors.New("configured media profiles share the same processing identity")
+		}
+		strategies[strategy] = true
+		byVersion[profile.version] = profile
+	}
+	return worker.RegisterJobs(&admission{profiles: byVersion, worker: worker}, &poll{profiles: byVersion})
 }
 
 // original accepts only the current finalized original on a host-approved

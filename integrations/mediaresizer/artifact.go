@@ -28,7 +28,7 @@ func (p *Pipeline) save(ctx context.Context, ticket ticket, artifact Artifact) e
 	if _, key, err := p.original(ctx, file); err != nil || key != ticket.SourceKey {
 		return err // Deleted or replaced: never attach a stale result.
 	}
-	if readyResizeArtifact(file.GetData().Presets[preset]) {
+	if committedDerivative(file.GetData().Presets[preset], name, output, contentType, ticket.MediaType) {
 		return nil // A retry can succeed after the remote download expires.
 	}
 	input, err := p.deps.Client.Download(ctx, ticket.MediaType, artifact)
@@ -66,14 +66,12 @@ func (p *Pipeline) save(ctx context.Context, ticket ticket, artifact Artifact) e
 	if http.DetectContentType(header[:n]) != contentType {
 		return errors.New("invalid media artifact type")
 	}
-	if _, err := temp.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
 	// Reserve the key before touching the disk. If the disk write succeeds
 	// but the last SQL commit does not, the native deletion plan will still
 	// find this object. A reservation is never exposed as a ready derivative.
 	needsWrite := false
 	if err := p.deps.Transaction.RunInTx(ctx, func(ctx context.Context) error {
+		needsWrite = false
 		file, err := p.deps.Files.GetByIDForUpdate(ctx, ticket.FileID)
 		if err != nil || file.ID != ticket.FileID {
 			return err
@@ -86,7 +84,13 @@ func (p *Pipeline) save(ctx context.Context, ticket ticket, artifact Artifact) e
 			if existing.RelativePath != output {
 				return errors.New("media artifact reservation mismatch")
 			}
-			needsWrite = !readyResizeArtifact(existing)
+			if readyResizeArtifact(existing) {
+				if !committedDerivative(existing, name, output, contentType, ticket.MediaType) {
+					return errors.New("media artifact metadata mismatch")
+				}
+				return nil
+			}
+			needsWrite = true
 			return nil
 		}
 		data.Presets[preset] = host.FilePreset{PresetName: name, RelativePath: output, MediaType: ticket.MediaType}
@@ -98,6 +102,7 @@ func (p *Pipeline) save(ctx context.Context, ticket ticket, artifact Artifact) e
 	}
 	var committed host.File
 	err = p.deps.Transaction.RunInTx(ctx, func(ctx context.Context) error {
+		committed = host.File{}
 		file, err := p.deps.Files.GetByIDForUpdate(ctx, ticket.FileID)
 		if err != nil || file.ID != ticket.FileID {
 			return err
@@ -112,11 +117,15 @@ func (p *Pipeline) save(ctx context.Context, ticket ticket, artifact Artifact) e
 			return errors.New("media artifact reservation mismatch")
 		}
 		if readyResizeArtifact(reservation) {
+			if !committedDerivative(reservation, name, output, contentType, ticket.MediaType) {
+				return errors.New("media artifact metadata mismatch")
+			}
 			return nil
 		}
 		// Hold the row lock across the bounded write so native deletion
 		// cannot finish removing this key before the object is written.
-		if err := disk.WriteStream(ctx, output, temp); err != nil {
+		// The transaction runner may replay the callback after a rollback.
+		if err := disk.WriteStream(ctx, output, io.NewSectionReader(temp, 0, size)); err != nil {
 			return err
 		}
 		data.Presets[preset] = host.FilePreset{
@@ -138,6 +147,11 @@ func (p *Pipeline) save(ctx context.Context, ticket ticket, artifact Artifact) e
 
 func readyResizeArtifact(preset host.FilePreset) bool {
 	return preset.RelativePath != "" && preset.Size > 0 && preset.ChecksumSHA256 != ""
+}
+
+func committedDerivative(preset host.FilePreset, name, key, mimeType, mediaType string) bool {
+	return readyResizeArtifact(preset) && preset.PresetName == name && preset.RelativePath == key &&
+		preset.MimeType == mimeType && preset.MediaType == mediaType
 }
 
 func artifactType(format string) string {
@@ -167,8 +181,7 @@ func (p *Pipeline) ReadyDerivative(ctx context.Context, file host.File, original
 	cfg := p.config
 	name, output := derivativeKey(key, p.identity(file.ID, key), cfg.Preset.Format)
 	preset := file.GetData().Presets[host.PresetName(name)]
-	if !readyResizeArtifact(preset) || preset.PresetName != name || preset.RelativePath != output ||
-		preset.MimeType != artifactType(cfg.Preset.Format) || preset.MediaType != cfg.MediaType {
+	if !committedDerivative(preset, name, output, artifactType(cfg.Preset.Format), cfg.MediaType) {
 		return "", nil
 	}
 	return output, nil
