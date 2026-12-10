@@ -3,7 +3,7 @@ module github.com/assurrussa/laravel-go-uploads/integrations/mediaresizer
 go 1.27.4
 
 require (
-	github.com/assurrussa/gouploads v0.16.1-0.20261210110259-e29c2ec6c92c
+	github.com/assurrussa/gouploads v0.17.0
 	github.com/assurrussa/outbox v0.17.0
 	go.laravel.com v0.3.0
 )

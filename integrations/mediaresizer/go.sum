@@ -8,8 +8,8 @@ github.com/assurrussa/gocache v0.2.1 h1:5DtDfEooT6WJV7ouUwTWBQ3Cu7N2zBXBeDGCc1jQ
 github.com/assurrussa/gocache v0.2.1/go.mod h1:2phNxsjBMsJ8l9pu04tuhAKEOOVR2ZmU799DLgQZEo8=
 github.com/assurrussa/godi v0.11.1 h1:ac/uoKntM+iOqBIV3uYIEwj+f7mKNOKZFmFfGXDOb8U=
 github.com/assurrussa/godi v0.11.1/go.mod h1:vwvJ7dQXzc9cyeRNMV1htWPReUkgbm7Na8HjjS4JB6Y=
-github.com/assurrussa/gouploads v0.16.1-0.20261210110259-e29c2ec6c92c h1:mWI7ycSyn+Qo4i/8cu8+78b+6sKsBGKC4DtpgTR1qi8=
-github.com/assurrussa/gouploads v0.16.1-0.20261210110259-e29c2ec6c92c/go.mod h1:7EX5RXRwB0tNYW9ueWL24tSP2K0AZ9x9MM0A2N0aEeo=
+github.com/assurrussa/gouploads v0.17.0 h1:Ve2UmiLeysIRLWP65LRuv32hFVUsu4vO/9cd1sQ/npw=
+github.com/assurrussa/gouploads v0.17.0/go.mod h1:7EX5RXRwB0tNYW9ueWL24tSP2K0AZ9x9MM0A2N0aEeo=
 github.com/assurrussa/outbox v0.17.0 h1:dDptnwDBs+G501MeWZOnpB8HvbvCvZgPWsOi/DiLZL0=
 github.com/assurrussa/outbox v0.17.0/go.mod h1:fzNmhtaNHltUtnUsj5KMQPNlnEB9tY/Z5MfsxJYvBgg=
 github.com/assurrussa/outbox/backends/pgsql v0.12.0 h1:24X++Mt2oFbW8gRBbIfPKEUMqBc8+OsaCgdZii2WC9A=
