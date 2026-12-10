@@ -1,0 +1,175 @@
+package mediaresizer
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path"
+
+	"github.com/assurrussa/gouploads/host"
+)
+
+func (p *Pipeline) save(ctx context.Context, ticket ticket, artifact Artifact) error {
+	maximumBytes := p.config.MaxArtifactBytes
+	contentType := artifactType(ticket.OutputFormat)
+	if ticket.IdempotencyKey == "" || ticket.Profile != artifact.Preset || contentType == "" {
+		return errors.New("invalid media artifact configuration")
+	}
+	name, output := derivativeKey(ticket.SourceKey, ticket.IdempotencyKey, ticket.OutputFormat)
+	preset := host.PresetName(name)
+	file, err := p.deps.Files.GetByID(ctx, ticket.FileID)
+	if err != nil || file.ID != ticket.FileID {
+		return err
+	}
+	if _, key, err := p.original(ctx, file); err != nil || key != ticket.SourceKey {
+		return err // Deleted or replaced: never attach a stale result.
+	}
+	if readyResizeArtifact(file.GetData().Presets[preset]) {
+		return nil // A retry can succeed after the remote download expires.
+	}
+	input, err := p.deps.Client.Download(ctx, ticket.MediaType, artifact)
+	if err != nil {
+		return err
+	}
+	if input.Body == nil {
+		return errors.New("media artifact response contains no stream")
+	}
+	defer func() { _ = input.Body.Close() }()
+	if input.ContentLength > maximumBytes || artifact.Size > maximumBytes {
+		return errors.New("media artifact exceeds the configured size")
+	}
+	// Read and verify outside the file transaction. The database row is
+	// locked only when committing this bounded spool to Laravel Storage.
+	temp, err := os.CreateTemp("", "mediaresizer-derivative-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = temp.Close(); _ = os.Remove(temp.Name()) }()
+	digest := sha256.New()
+	size, err := io.Copy(io.MultiWriter(temp, digest), io.LimitReader(input.Body, maximumBytes+1))
+	if err != nil {
+		return err
+	}
+	if size <= 0 || size > maximumBytes || (input.ContentLength > 0 && size != input.ContentLength) ||
+		(artifact.Size > 0 && size != artifact.Size) {
+		return errors.New("invalid media artifact length")
+	}
+	var header [512]byte
+	n, err := temp.ReadAt(header[:], 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if http.DetectContentType(header[:n]) != contentType {
+		return errors.New("invalid media artifact type")
+	}
+	if _, err := temp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	// Reserve the key before touching the disk. If the disk write succeeds
+	// but the last SQL commit does not, the native deletion plan will still
+	// find this object. A reservation is never exposed as a ready derivative.
+	needsWrite := false
+	if err := p.deps.Transaction.RunInTx(ctx, func(ctx context.Context) error {
+		file, err := p.deps.Files.GetByIDForUpdate(ctx, ticket.FileID)
+		if err != nil || file.ID != ticket.FileID {
+			return err
+		}
+		if _, key, err := p.original(ctx, file); err != nil || key != ticket.SourceKey {
+			return err
+		}
+		data := file.GetData()
+		if existing, reserved := data.Presets[preset]; reserved {
+			if existing.RelativePath != output {
+				return errors.New("media artifact reservation mismatch")
+			}
+			needsWrite = !readyResizeArtifact(existing)
+			return nil
+		}
+		data.Presets[preset] = host.FilePreset{PresetName: name, RelativePath: output, MediaType: ticket.MediaType}
+		file.SetData(data)
+		needsWrite = true
+		return p.deps.Files.Update(ctx, file.ID, file)
+	}); err != nil || !needsWrite {
+		return err
+	}
+	var committed host.File
+	err = p.deps.Transaction.RunInTx(ctx, func(ctx context.Context) error {
+		file, err := p.deps.Files.GetByIDForUpdate(ctx, ticket.FileID)
+		if err != nil || file.ID != ticket.FileID {
+			return err
+		}
+		disk, key, err := p.original(ctx, file)
+		if err != nil || key != ticket.SourceKey {
+			return err
+		}
+		data := file.GetData()
+		reservation := data.Presets[preset]
+		if reservation.RelativePath != output {
+			return errors.New("media artifact reservation mismatch")
+		}
+		if readyResizeArtifact(reservation) {
+			return nil
+		}
+		// Hold the row lock across the bounded write so native deletion
+		// cannot finish removing this key before the object is written.
+		if err := disk.WriteStream(ctx, output, temp); err != nil {
+			return err
+		}
+		data.Presets[preset] = host.FilePreset{
+			PresetName: name, RelativePath: output, Size: size, MimeType: contentType, MediaType: ticket.MediaType,
+			ChecksumSHA256: fmt.Sprintf("%x", digest.Sum(nil)),
+		}
+		file.SetData(data)
+		if err := p.deps.Files.Update(ctx, file.ID, file); err != nil {
+			return err
+		}
+		committed = file
+		return nil
+	})
+	if err == nil && committed.ID > 0 && p.deps.OnReady != nil {
+		p.deps.OnReady(ctx, committed)
+	}
+	return err
+}
+
+func readyResizeArtifact(preset host.FilePreset) bool {
+	return preset.RelativePath != "" && preset.Size > 0 && preset.ChecksumSHA256 != ""
+}
+
+func artifactType(format string) string {
+	switch format {
+	case "mp4":
+		return "video/mp4"
+	case "png":
+		return "image/png"
+	default:
+		return ""
+	}
+}
+
+func derivativeKey(original, identity, format string) (name, key string) {
+	hash := sha256.Sum256([]byte(identity))
+	name = fmt.Sprintf("flint-resized-%x", hash[:16])
+	return name, path.Join(path.Dir(original), name+"."+format)
+}
+
+// ReadyDerivative returns the verified derivative key for a file the caller
+// has already authorized. The returned key is not an authorization grant.
+func (p *Pipeline) ReadyDerivative(ctx context.Context, file host.File, original string) (string, error) {
+	_, key, err := p.original(ctx, file)
+	if err != nil || key == "" || key != original {
+		return "", err
+	}
+	cfg := p.config
+	name, output := derivativeKey(key, p.identity(file.ID, key), cfg.Preset.Format)
+	preset := file.GetData().Presets[host.PresetName(name)]
+	if !readyResizeArtifact(preset) || preset.PresetName != name || preset.RelativePath != output ||
+		preset.MimeType != artifactType(cfg.Preset.Format) || preset.MediaType != cfg.MediaType {
+		return "", nil
+	}
+	return output, nil
+}
