@@ -112,6 +112,9 @@ type Dependencies struct {
 	// BeforeReady runs on the same writer transaction, once all variants
 	// are committed. Use it to switch a host record and enqueue cleanup.
 	BeforeReady func(context.Context, host.File, ReadyResult) error
+	// BeforeDiscard stages cleanup of released derivative reservations when
+	// a token operation loses its source. It runs on the writer transaction.
+	BeforeDiscard func(context.Context, host.File, []string) error
 	// OnReady optionally notifies the host after the derivative commits.
 	OnReady func(ctx context.Context, file host.File)
 }

@@ -4,9 +4,11 @@
 package mediaresizer_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -30,12 +32,31 @@ type tokenFixtureClient struct {
 	admissions           map[string]outbox.JobID
 	requests             map[string][2]string
 	lostResponse         bool
+	blockArtifact        string
+	artifact             []byte
 	presets              []resizer.Preset
 }
 
-type transactionFixtureJobs struct{ worker *notificationWorker }
+func (c *tokenFixtureClient) Download(ctx context.Context, kind string, artifact resizer.Artifact) (resizer.Stream, error) {
+	if c.blockArtifact == artifact.Preset {
+		return resizer.Stream{}, errors.New("fixture artifact unavailable")
+	}
+	if c.artifact == nil {
+		return c.fixtureClient.Download(ctx, kind, artifact)
+	}
+	c.downloads++
+	return resizer.Stream{Body: io.NopCloser(bytes.NewReader(c.artifact)), ContentLength: int64(len(c.artifact))}, nil
+}
 
-func (j transactionFixtureJobs) Put(ctx context.Context, name, payload string, at time.Time) (outbox.JobID, error) {
+type transactionFixtureJobs struct {
+	worker *notificationWorker
+	err    error
+}
+
+func (j *transactionFixtureJobs) Put(ctx context.Context, name, payload string, at time.Time) (outbox.JobID, error) {
+	if j.err != nil {
+		return outbox.JobID{}, j.err
+	}
 	result, err := j.worker.PutVersionedUnique(ctx, name+":"+payload, name, outbox.DefaultSchemaVersion, payload, at)
 	return result.JobID, err
 }
@@ -110,9 +131,12 @@ func testTokenPipeline(t *testing.T, writer *db.DB) {
 		return db.Transaction(writer.Context(ctx), run)
 	}
 	worker := &notificationWorker{existingWorker: f.worker, enqueued: map[string]string{}, dueAt: map[string]time.Time{}}
+	transactionJobs := &transactionFixtureJobs{worker: worker}
 	cfg := resizer.NotificationConfig{BaseURL: "https://consumer.example.test/media", SourceKey: "application-key-only"}
-	wire := &tokenFixtureClient{fixtureClient: f.client, credential: "old-app-token", lostResponse: true,
-		admissions: map[string]outbox.JobID{}, requests: map[string][2]string{}}
+	wire := &tokenFixtureClient{
+		fixtureClient: f.client, credential: "old-app-token", lostResponse: true,
+		admissions: map[string]outbox.JobID{}, requests: map[string][2]string{},
+	}
 	ready := 0
 	pipeline, err := resizer.New(resizer.Config{
 		ProcessorIdentity: "https://processor.invalid/jobs", MediaType: "video", ProfileID: "catalog-video",
@@ -122,7 +146,7 @@ func testTokenPipeline(t *testing.T, writer *db.DB) {
 		},
 		Primary: "compressed", MaxArtifactBytes: 1000, Window: time.Hour,
 	}, resizer.Dependencies{
-		Client: wire, Files: f.files, Transaction: f.files, TransactionJobs: transactionFixtureJobs{worker},
+		Client: wire, Files: f.files, Transaction: f.files, TransactionJobs: transactionJobs,
 		ResolveDisk: func(context.Context, host.File) (*storage.Disk, error) { return disk, nil },
 		ActorID:     func(int64) host.UserID { return f.actor },
 		BeforeReady: func(ctx context.Context, _ host.File, result resizer.ReadyResult) error {
@@ -219,6 +243,13 @@ func testTokenPipeline(t *testing.T, writer *db.DB) {
 	if callback.Query().Get("proof") == source.Query().Get("proof") {
 		t.Fatal("callback and original must not share a proof")
 	}
+	wire.blockArtifact = "compressed"
+	if _, deferred := outbox.DeferTime(watch.Handle(ctx, firstWatch)); !deferred || wire.downloads != 1 || ready != 0 {
+		t.Fatal("fixture did not commit only the first variant before rotating the token")
+	}
+	wire.blockArtifact = ""
+	wire.artifact = bytes.Clone(artifactBytes)
+	wire.artifact[len(wire.artifact)-1] ^= 1
 	wire.credential = "new-app-token"
 	if err := pipeline.EnableNotifications(cfg, writer, worker); err != nil {
 		t.Fatal(err)
@@ -231,7 +262,7 @@ func testTokenPipeline(t *testing.T, writer *db.DB) {
 	}
 	var rotation string
 	for key, payload := range worker.enqueued {
-		if strings.HasPrefix(key, "mediaresizer.reconcile:rotation:") {
+		if strings.HasPrefix(key, "mediaresizer.reconcile:{") {
 			rotation = payload
 		}
 	}
@@ -247,18 +278,68 @@ func testTokenPipeline(t *testing.T, writer *db.DB) {
 	if nextAttempt == oldAttempt || wire.admissions[nextAttempt].IsZero() || len(wire.admissions) != 2 {
 		t.Fatal("rotation did not submit a new job with the new attempt's key")
 	}
-	if err := watch.Handle(ctx, firstWatch); err != nil || wire.downloads != 0 {
+	if err := watch.Handle(ctx, firstWatch); err != nil || wire.downloads != 1 {
 		t.Fatalf("old watcher was allowed to publish: %v", err)
 	}
-	if err := watch.Handle(ctx, worker.enqueued["mediaresizer.reconcile:watch:"+nextAttempt]); err != nil {
+	rotatedWatch := worker.enqueued["mediaresizer.reconcile:watch:"+nextAttempt]
+	wire.status = "failed"
+	if err := watch.Handle(ctx, rotatedWatch); err != nil {
+		t.Fatal(err)
+	}
+	assertState := func(want string) {
+		t.Helper()
+		if observed, err := pipeline.NotificationState(ctx, f.files.file, originalKey); err != nil || observed != want {
+			t.Fatalf("notification state = %q, %v, want %q", observed, err, want)
+		}
+	}
+	assertState(resizer.JobFailed)
+	transactionJobs.err = errors.New("fixture: queue write rejected")
+	if err := pipeline.RetryNotification(ctx, f.files.file, originalKey); !errors.Is(err, transactionJobs.err) {
+		t.Fatalf("queue error = %v", err)
+	}
+	assertState(resizer.JobFailed)
+	transactionJobs.err = nil
+	queued := len(worker.enqueued)
+	for i := 0; i < 2; i++ {
+		if err := pipeline.RetryNotification(ctx, f.files.file, originalKey); err != nil {
+			t.Fatal(err)
+		}
+		assertState(resizer.JobPending)
+	}
+	if len(worker.enqueued) != queued+1 || wire.submitted != 3 {
+		t.Fatal("retry must persist one new ticket before the worker submits it")
+	}
+	if err := watch.Handle(ctx, rotatedWatch); err != nil || wire.downloads != 1 {
+		t.Fatalf("retry did not fence its predecessor: %v", err)
+	}
+	var retry string
+	for key, payload := range worker.enqueued {
+		if strings.HasPrefix(key, "mediaresizer.reconcile:{") && payload != rotation {
+			retry = payload
+		}
+	}
+	if retry == "" {
+		t.Fatal("retry was not durable")
+	}
+	if err := watch.Handle(ctx, retry); err != nil {
+		if _, deferred := outbox.DeferTime(err); !deferred {
+			t.Fatal(err)
+		}
+	}
+	retryAttempt := path.Base(strings.SplitN(wire.callback, "?", 2)[0])
+	if retryAttempt == nextAttempt || len(wire.admissions) != 3 {
+		t.Fatal("retry did not submit a fenced successor")
+	}
+	wire.status = "done"
+	if err := watch.Handle(ctx, worker.enqueued["mediaresizer.reconcile:watch:"+retryAttempt]); err != nil {
 		t.Fatal(err)
 	}
 	result, err := pipeline.ReadyVariants(ctx, f.files.file, originalKey)
-	if err != nil || len(result.Variants) != 2 || ready != 1 || wire.downloads != 2 {
+	if err != nil || len(result.Variants) != 2 || ready != 1 || wire.downloads != 3 {
 		t.Fatalf("unexpected publication: variants=%d ready=%d downloads=%d err=%v", len(result.Variants), ready, wire.downloads, err)
 	}
 	for _, variant := range result.Variants {
-		if got, err := disk.Get(ctx, variant.RelativePath); err != nil || string(got) != string(artifactBytes) {
+		if got, err := disk.Get(ctx, variant.RelativePath); err != nil || !bytes.Equal(got, wire.artifact) {
 			t.Fatalf("invalid stored variant: %v", err)
 		}
 	}

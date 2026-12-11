@@ -285,12 +285,21 @@ func (p *Pipeline) rotateCredential(ctx context.Context, o mediaOperation) error
 		if err != nil || updated == 0 {
 			return err
 		}
-		data, err := json.Marshal(reconcilePayload{FileID: o.FileID, Version: p.version, Attempt: successor})
+		data, err := p.transitionTicket(o, successor)
 		if err != nil {
 			return err
 		}
 		_, err = p.deps.TransactionJobs.Put(ctx, reconcileJob, string(data), time.Now().UTC())
 		return err
+	})
+}
+
+func (p *Pipeline) transitionTicket(previous mediaOperation, successor string) ([]byte, error) {
+	// Submission has a separate ticket from the watcher it schedules. Once
+	// the remote ID is saved, this ticket can be acknowledged immediately.
+	return json.Marshal(reconcilePayload{
+		FileID: previous.FileID, Version: p.version,
+		Attempt: successor, Previous: previous.AttemptID, Source: previous.SourceIdentity,
 	})
 }
 
@@ -439,8 +448,7 @@ func (p *Pipeline) reconcile(ctx context.Context, payload reconcilePayload) erro
 		return err
 	}
 	if source == "" || source != o.SourceKey || o.SourceIdentity != p.identity(o.FileID, source) {
-		_, err = n.attempt(ctx, o.AttemptID).WhereEq(stateColumn, o.State).Update(ctx, db.Values{stateColumn: JobFailed})
-		return err
+		return p.failDetached(ctx, o)
 	}
 	if p.readyDerivativeForKey(file, source) != "" {
 		_, err = n.attempt(ctx, o.AttemptID).WhereEq(stateColumn, o.State).Update(ctx, db.Values{stateColumn: stateReady})
@@ -458,6 +466,26 @@ func (p *Pipeline) reconcile(ctx context.Context, payload reconcilePayload) erro
 		return outbox.DeferAt(errors.New("media admission recovered"), time.Now().Add(n.ReconcileEvery))
 	}
 	return p.reconcileRemote(ctx, o)
+}
+
+func (p *Pipeline) failDetached(ctx context.Context, o mediaOperation) error {
+	n := p.notifications
+	fail := func(ctx context.Context) (int64, error) {
+		return n.attempt(ctx, o.AttemptID).WhereEq(stateColumn, o.State).Update(ctx, db.Values{stateColumn: JobFailed})
+	}
+	if !p.tokenProfile() || p.deps.BeforeDiscard == nil {
+		_, err := fail(ctx)
+		return err
+	}
+	return p.deps.Transaction.RunInTx(ctx, func(ctx context.Context) error {
+		if !n.writer.Within(ctx).InTransaction() {
+			return errors.New("media detachment and cleanup must share a Laravel writer transaction")
+		}
+		if updated, err := fail(ctx); err != nil || updated == 0 {
+			return err
+		}
+		return p.resetArtifacts(ctx, o, true)
+	})
 }
 
 func (p *Pipeline) retryOperation(ctx context.Context, payload reconcilePayload) error {
@@ -558,6 +586,9 @@ func (p *Pipeline) RetryNotification(ctx context.Context, file host.File, origin
 	if o.State != JobFailed {
 		return nil
 	}
+	if p.tokenProfile() {
+		return p.retryTokenNotification(ctx, o)
+	}
 	payload := reconcilePayload{
 		FileID: o.FileID, Version: p.version,
 		Attempt: o.nextAttempt(), Previous: o.AttemptID, Source: o.SourceIdentity,
@@ -574,16 +605,32 @@ func (p *Pipeline) RetryNotification(ctx context.Context, file host.File, origin
 	return err
 }
 
+func (p *Pipeline) retryTokenNotification(ctx context.Context, failed mediaOperation) error {
+	n := p.notifications
+	successor := failed.nextAttempt()
+	data, err := p.transitionTicket(failed, successor)
+	if err != nil {
+		return err
+	}
+	return p.deps.Transaction.RunInTx(ctx, func(ctx context.Context) error {
+		if !n.writer.Within(ctx).InTransaction() {
+			return errors.New("media retry and enqueue must share a Laravel writer transaction")
+		}
+		updated, err := n.attempt(ctx, failed.AttemptID).WhereEq(stateColumn, JobFailed).Update(ctx, p.attemptValues(successor))
+		if err != nil || updated == 0 {
+			return err
+		}
+		_, err = p.deps.TransactionJobs.Put(ctx, reconcileJob, string(data), time.Now().UTC())
+		return err
+	})
+}
+
 func (p *Pipeline) finishOperation(ctx context.Context, o mediaOperation, job Job) error {
 	n := p.notifications
 	if o.State != stateCommitting {
-		o.ExpiresAt = time.Now().Add(n.IdleTimeout).UnixMilli()
-		rows, err := n.attempt(ctx, o.AttemptID).WhereIn(stateColumn, []string{stateQueued, stateRunning, stateNotified}).
-			Update(ctx, db.Values{stateColumn: stateCommitting, expiryColumn: o.ExpiresAt})
-		if err != nil || rows == 0 {
+		if started, err := p.beginCommit(ctx, o); err != nil || !started {
 			return err
 		}
-		o.State = stateCommitting
 	} else if time.Now().UnixMilli() >= o.ExpiresAt {
 		return n.expire(ctx, o)
 	}
@@ -610,18 +657,59 @@ func (p *Pipeline) finishOperation(ctx context.Context, o mediaOperation, job Jo
 			return outbox.DeferAt(err, time.Now().Add(n.ReconcileEvery))
 		}
 	}
-	return p.waitForPublication(ctx, o.AttemptID)
+	return p.waitForPublication(ctx, o)
 }
 
-func (p *Pipeline) waitForPublication(ctx context.Context, attempt string) error {
+func (p *Pipeline) beginCommit(ctx context.Context, o mediaOperation) (bool, error) {
+	n := p.notifications
+	start := func(ctx context.Context) (bool, error) {
+		now := time.Now()
+		rows, err := n.attempt(ctx, o.AttemptID).WhereIn(stateColumn, []string{stateQueued, stateRunning, stateNotified}).
+			WhereGt(expiryColumn, now.UnixMilli()).
+			Update(ctx, db.Values{stateColumn: stateCommitting, expiryColumn: now.Add(n.IdleTimeout).UnixMilli()})
+		return rows != 0, err
+	}
+	if !p.tokenProfile() {
+		return start(ctx)
+	}
+	var started bool
+	err := p.deps.Transaction.RunInTx(ctx, func(ctx context.Context) error {
+		if !n.writer.Within(ctx).InTransaction() {
+			return errors.New("media operation and file must share a Laravel writer transaction")
+		}
+		var err error
+		started, err = start(ctx)
+		if err != nil || !started {
+			return err
+		}
+		return p.resetArtifacts(ctx, o, false)
+	})
+	return started, err
+}
+
+func (p *Pipeline) waitForPublication(ctx context.Context, o mediaOperation) error {
 	n := p.notifications
 	// A file can disappear or change while its derivative downloads. save
 	// skips that write. Keep the watcher until a terminal state is durable.
-	pending, err := n.attempt(ctx, attempt).WhereEq(stateColumn, stateCommitting).Exists(ctx)
-	if pending && err == nil {
-		err = errors.New("media artifact still pending")
+	pending, err := n.attempt(ctx, o.AttemptID).WhereEq(stateColumn, stateCommitting).Exists(ctx)
+	if err != nil || !pending {
+		return err
 	}
-	return outbox.DeferAt(err, time.Now().Add(n.ReconcileEvery))
+	if p.tokenProfile() && p.deps.BeforeDiscard != nil {
+		file, err := p.deps.Files.GetByID(ctx, o.FileID)
+		if err != nil {
+			return err
+		}
+		_, source, err := p.original(ctx, file)
+		if err != nil {
+			return err
+		}
+		if source != o.SourceKey {
+			o.State = stateCommitting
+			return p.failDetached(ctx, o)
+		}
+	}
+	return outbox.DeferAt(errors.New("media artifact still pending"), time.Now().Add(n.ReconcileEvery))
 }
 
 // Keep the attempt lock through the host file transaction. An expired worker

@@ -227,6 +227,45 @@ func (p *Pipeline) artifactKey(original, identity, name, format string) (presetN
 	return derivativeKey(original, identity, format)
 }
 
+// A new attempt verifies every output and reuses its private object keys.
+// Detachment hands released reservations to the host's cleanup worker.
+func (p *Pipeline) resetArtifacts(ctx context.Context, operation mediaOperation, discard bool) error {
+	file, err := p.deps.Files.GetByIDForUpdate(ctx, operation.FileID)
+	if err != nil || file.ID != operation.FileID {
+		return err
+	}
+	data := file.GetData()
+	changed := false
+	var released []string
+	for _, spec := range p.config.outputs() {
+		name, key := p.artifactKey(operation.SourceKey, operation.SourceIdentity, spec.Name, spec.Format)
+		preset := host.PresetName(name)
+		stored := data.Presets[preset]
+		if stored.RelativePath != key {
+			continue
+		}
+		if discard {
+			released = append(released, key)
+			delete(data.Presets, preset)
+			changed = true
+		} else if readyResizeArtifact(stored) {
+			data.Presets[preset] = host.FilePreset{PresetName: name, RelativePath: key, MediaType: p.config.MediaType}
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	file.SetData(data)
+	if err := p.deps.Files.Update(ctx, file.ID, file); err != nil {
+		return err
+	}
+	if discard {
+		return p.deps.BeforeDiscard(ctx, file, released)
+	}
+	return nil
+}
+
 // ReadyVariants reads a complete set of validated variants for a file the
 // host has already authorized. sourceKey identifies the admitted original;
 // it can still be used after the host promotes a variant to the main file.
