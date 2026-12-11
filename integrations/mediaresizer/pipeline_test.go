@@ -233,16 +233,29 @@ func newFixture(t *testing.T, ctx context.Context, disk *storage.Disk) *fixture 
 			}},
 		}},
 	}
+	f.pipeline = f.pipelineWithArtifactLimit(t, disk, 1000)
+	if err := disk.Put(ctx, originalKey, []byte("original")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.pipeline.Register(f.worker); err != nil || len(f.worker.jobs) != 3 {
+		t.Fatalf("both handlers must use the supplied registry: %v", err)
+	}
+	return f
+}
+
+func (f *fixture) pipelineWithArtifactLimit(t *testing.T, disk *storage.Disk, limit int64) *resizer.Pipeline {
+	t.Helper()
+	owner := *f.files.file.UserID
 	cfg := resizer.Config{
 		Namespace: "host", ProcessorIdentity: "https://processor.invalid", MediaType: "video",
 		Preset:           resizer.Preset{Name: "compressed", Format: "mp4", Width: 32, Height: 32, Quality: 80},
-		MaxArtifactBytes: 1000, Window: time.Hour,
+		MaxArtifactBytes: limit, Window: time.Hour,
 	}
 	version, err := cfg.ProfileVersion(f.client)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.pipeline, err = resizer.New(cfg, resizer.Dependencies{
+	pipeline, err := resizer.New(cfg, resizer.Dependencies{
 		Client: f.client, Files: f.files, Transaction: f.files,
 		ResolveDisk: func(_ context.Context, file host.File) (*storage.Disk, error) {
 			if file.UserID == nil || *file.UserID != owner ||
@@ -267,16 +280,10 @@ func newFixture(t *testing.T, ctx context.Context, disk *storage.Disk) *fixture 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.pipeline.ProfileVersion() != version {
+	if pipeline.ProfileVersion() != version {
 		t.Fatal("boot configuration and registered worker disagree on the strategy ID")
 	}
-	if err := disk.Put(ctx, originalKey, []byte("original")); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.pipeline.Register(f.worker); err != nil || len(f.worker.jobs) != 3 {
-		t.Fatalf("both handlers must use the supplied registry: %v", err)
-	}
-	return f
+	return pipeline
 }
 
 func (f *fixture) admit(ctx context.Context, actor host.UserID) error {

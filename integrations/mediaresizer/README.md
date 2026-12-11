@@ -92,6 +92,12 @@ The processor must generate signed artifact links with the same origin as its co
 
 ## Verify admission retries
 
+The root `make check` runs `test-mediaresizer-sql`, including callback retry
+after an artifact limit change. Run `make test-mediaresizer-sql` from the
+repository root to repeat the SQLite tests. Set `MEDIARESIZER_TEST_POSTGRES`
+and `MEDIARESIZER_TEST_MYSQL` to disposable databases on `127.0.0.1` to
+exercise those engines in the same run.
+
 With a disposable Media Resizer configured as above and listening on loopback,
 run from this module:
 

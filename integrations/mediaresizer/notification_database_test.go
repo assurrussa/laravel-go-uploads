@@ -1,7 +1,6 @@
 //go:build ignore
 
-// Run using the same disposable module manifest as status_database_test.go:
-// go test -mod=mod -modfile="$tmp/status.mod" pipeline_test.go status_database_test.go notification_database_test.go
+// Run from the repository root with make test-mediaresizer-sql.
 package mediaresizer_test
 
 import (
@@ -25,6 +24,7 @@ import (
 	"go.laravel.com/db/postgres"
 	"go.laravel.com/db/sqlite"
 	"go.laravel.com/schema"
+	"go.laravel.com/storage"
 
 	resizer "github.com/assurrussa/laravel-go-uploads/integrations/mediaresizer"
 )
@@ -38,19 +38,33 @@ func (c *fixtureClient) SubmitWithWebhook(ctx context.Context, kind, identity, s
 
 type notificationWorker struct {
 	*existingWorker
-	enqueued map[string]string
+	enqueued   map[string]string
+	ackedRetry string
+	dueAt      map[string]time.Time
 }
 
-func (w *notificationWorker) PutVersionedUnique(_ context.Context, key, name string, _ outbox.SchemaVersion, body string, _ time.Time) (outbox.UniquePutResult, error) {
+func (w *notificationWorker) PutVersionedUnique(
+	_ context.Context, key, name string, _ outbox.SchemaVersion, body string, due time.Time,
+) (outbox.UniquePutResult, error) {
 	if name != "mediaresizer.reconcile" {
 		return outbox.UniquePutResult{}, fmt.Errorf("unexpected job: %s", name)
 	}
-	if prior, exists := w.enqueued[key]; !exists {
-		w.enqueued[key] = body
-	} else if prior != body {
-		return outbox.UniquePutResult{}, outbox.ErrIdempotencyConflict
+	if key == w.ackedRetry {
+		return outbox.UniquePutResult{}, nil // An acknowledged retry has no remaining job to run.
 	}
-	return outbox.UniquePutResult{}, nil
+	if prior, exists := w.enqueued[key]; exists {
+		if prior != body || !w.dueAt[key].Equal(due) {
+			return outbox.UniquePutResult{}, outbox.ErrIdempotencyConflict
+		}
+		return outbox.UniquePutResult{}, nil
+	}
+	w.enqueued[key] = body
+	w.dueAt[key] = due
+	return outbox.UniquePutResult{Created: true}, nil
+}
+
+func notificationRetryKey(previous string, pipeline *resizer.Pipeline) string {
+	return "mediaresizer.reconcile:retry-v2:" + previous + ":" + pipeline.ProfileVersion()
 }
 
 func notificationEngines(t *testing.T, run func(*testing.T, *db.DB)) {
@@ -81,7 +95,7 @@ func notificationFixture(t *testing.T, writer *db.DB) (context.Context, *fixture
 	f.files.transaction = func(ctx context.Context, run func(context.Context) error) error {
 		return db.Transaction(writer.Context(ctx), run)
 	}
-	worker := &notificationWorker{existingWorker: f.worker, enqueued: map[string]string{}}
+	worker := &notificationWorker{existingWorker: f.worker, enqueued: map[string]string{}, dueAt: map[string]time.Time{}}
 	cfg := resizer.NotificationConfig{BaseURL: "https://consumer.example.test/media", SourceKey: "source-only-fixture", WebhookSecret: "webhook-only-fixture"}
 	if err := f.pipeline.EnableNotifications(cfg, writer, worker); err != nil {
 		t.Fatal(err)
@@ -212,7 +226,7 @@ func checkFailedAttempt(t *testing.T, writer *db.DB) {
 	if err := f.pipeline.RetryNotification(ctx, f.files.file, originalKey); err != nil {
 		t.Fatalf("duplicate retry: %v", err)
 	}
-	payload := worker.enqueued["mediaresizer.reconcile:retry:"+oldAttempt]
+	payload := worker.enqueued[notificationRetryKey(oldAttempt, f.pipeline)]
 	if payload == "" {
 		t.Fatal("retry not queued")
 	}
@@ -230,6 +244,78 @@ func checkFailedAttempt(t *testing.T, writer *db.DB) {
 	}
 	if err := job.Handle(ctx, worker.enqueued["mediaresizer.reconcile:watch:"+attempt]); err != nil || f.client.downloads != 1 {
 		t.Fatalf("new attempt did not complete once: downloads=%d err=%v", f.client.downloads, err)
+	}
+}
+
+func TestNotificationRetryUsesIncreasedArtifactLimit(t *testing.T) {
+	notificationEngines(t, checkIncreasedArtifactLimit)
+}
+
+func checkIncreasedArtifactLimit(t *testing.T, writer *db.DB) {
+	t.Helper()
+	ctx, f, worker, cfg := notificationFixture(t, writer)
+	disk := storage.From(ctx).Disk("media")
+	configure := func(limit int64) {
+		t.Helper()
+		f.pipeline = f.pipelineWithArtifactLimit(t, disk, limit)
+		if err := f.pipeline.EnableNotifications(cfg, writer, worker); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.pipeline.Register(worker); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configure(16)
+	if err := f.admit(ctx, f.actor); err != nil {
+		t.Fatal(err)
+	}
+	oldAttempt := path.Base(path.Dir(f.client.source))
+	oldWatch := worker.enqueued["mediaresizer.reconcile:watch:"+oldAttempt]
+	job := worker.jobs["mediaresizer.reconcile"]
+	err := job.Handle(ctx, oldWatch)
+	if _, deferred := outbox.DeferTime(err); !deferred || !strings.Contains(err.Error(), "exceeds the configured size") {
+		t.Fatalf("first attempt should defer after exceeding the artifact limit: %v", err)
+	}
+	if _, err := db.Table("gouploads_media_operations").WhereEq("attempt_id", oldAttempt).Update(ctx, db.Values{"expires_at": int64(0)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := job.Handle(ctx, oldWatch); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := f.pipeline.NotificationState(ctx, f.files.file, originalKey); state != resizer.JobFailed || err != nil {
+		t.Fatalf("first attempt should now be terminal: state=%q err=%v", state, err)
+	}
+	worker.ackedRetry = "mediaresizer.reconcile:retry:" + oldAttempt
+	configure(64)
+	if err := f.pipeline.RetryNotification(ctx, f.files.file, originalKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.pipeline.RetryNotification(ctx, f.files.file, originalKey); err != nil {
+		t.Fatalf("duplicate retry: %v", err)
+	}
+	retryKey := notificationRetryKey(oldAttempt, f.pipeline)
+	payload := worker.enqueued[retryKey]
+	if payload == "" || !worker.dueAt[retryKey].Before(time.Now()) {
+		t.Fatal("retry should enqueue an immediately runnable job despite the prior acknowledgment")
+	}
+	f.client.id = outbox.NewJobID()
+	job = worker.jobs["mediaresizer.reconcile"]
+	if err := job.Handle(ctx, payload); err != nil {
+		t.Fatal(err)
+	}
+	attempt := path.Base(path.Dir(f.client.source))
+	if attempt == oldAttempt || f.client.submitted != 2 {
+		t.Fatalf("retry should submit a new attempt: changed=%t submits=%d", attempt != oldAttempt, f.client.submitted)
+	}
+	if err := job.Handle(ctx, worker.enqueued["mediaresizer.reconcile:watch:"+attempt]); err != nil {
+		t.Fatal(err)
+	}
+	key, err := f.pipeline.ReadyDerivative(ctx, f.files.file, originalKey)
+	if err != nil || key == "" {
+		t.Fatalf("missing ready derivative under the increased limit: %v", err)
+	}
+	if data, err := disk.Get(ctx, key); err != nil || !bytes.Equal(data, artifactBytes) {
+		t.Fatalf("derivative bytes mismatch: %v", err)
 	}
 }
 
@@ -257,7 +343,7 @@ func TestExpiringAttemptDuringArtifactDownload(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.client.id = outbox.NewJobID()
-			if err := job.Handle(ctx, worker.enqueued["mediaresizer.reconcile:retry:"+old]); err != nil {
+			if err := job.Handle(ctx, worker.enqueued[notificationRetryKey(old, f.pipeline)]); err != nil {
 				t.Fatal(err)
 			}
 		}

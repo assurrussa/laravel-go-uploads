@@ -239,6 +239,11 @@ func (n *notificationRuntime) enqueue(ctx context.Context, o mediaOperation, cau
 	}
 	_, err = n.worker.PutVersionedUnique(ctx, reconcileJob+":"+cause+":"+o.AttemptID, reconcileJob,
 		outbox.DefaultSchemaVersion, string(data), at)
+	// The watch or webhook key binds an immutable attempt and payload. Outbox
+	// also fingerprints its due time, so a later wake keeps the first schedule.
+	if errors.Is(err, outbox.ErrIdempotencyConflict) {
+		return nil
+	}
 	return err
 }
 
@@ -296,13 +301,7 @@ func (r *notificationReconcile) Handle(ctx context.Context, raw string) error {
 func (p *Pipeline) reconcile(ctx context.Context, payload reconcilePayload) error {
 	n := p.notifications
 	if payload.Previous != "" {
-		_, err := n.operations(ctx).WhereEq("file_id", payload.FileID).WhereEq("profile_version", p.version).
-			WhereEq("source_identity", payload.Source).WhereEq("attempt_id", payload.Previous).
-			WhereEq(stateColumn, JobFailed).Update(ctx, db.Values{
-			"attempt_id": payload.Attempt, remoteIDColumn: "", stateColumn: stateQueued,
-			"signer_id": signerID(n.SourceKey), "source_base": n.BaseURL, expiryColumn: time.Now().Add(p.config.Window).UnixMilli(),
-		})
-		if err != nil {
+		if err := p.retryOperation(ctx, payload); err != nil {
 			return err
 		}
 	}
@@ -313,10 +312,13 @@ func (p *Pipeline) reconcile(ctx context.Context, payload reconcilePayload) erro
 	if err != nil {
 		return err
 	}
-	if o.FileID != payload.FileID || o.ProfileVersion != p.version {
+	if o.FileID != payload.FileID || (payload.Previous == "" && o.ProfileVersion != p.version) ||
+		(payload.Previous != "" && o.SourceIdentity != payload.Source) {
 		return outbox.Permanent(errors.New("notification ticket mismatch"))
 	}
-	if o.State == stateReady || o.State == JobFailed {
+	// Competing retry tickets can name the same successor. Only the profile
+	// stored by the successful transition can act on that attempt.
+	if o.ProfileVersion != p.version || o.State == stateReady || o.State == JobFailed {
 		return nil
 	}
 	file, err := p.deps.Files.GetByID(ctx, o.FileID)
@@ -344,6 +346,35 @@ func (p *Pipeline) reconcile(ctx context.Context, payload reconcilePayload) erro
 		return outbox.DeferAt(errors.New("media admission recovered"), time.Now().Add(n.ReconcileEvery))
 	}
 	return p.reconcileRemote(ctx, o)
+}
+
+func (p *Pipeline) retryOperation(ctx context.Context, payload reconcilePayload) error {
+	n := p.notifications
+	previous := n.attempt(ctx, payload.Previous)
+	// The unique predecessor identifies a fixed profile until this transition
+	// replaces both the attempt and the profile version in one update.
+	updated, err := previous.WhereEq("file_id", payload.FileID).WhereEq("source_identity", payload.Source).
+		WhereEq(stateColumn, JobFailed).Update(ctx, db.Values{
+		"attempt_id": payload.Attempt, "profile_version": p.version, remoteIDColumn: "", stateColumn: stateQueued,
+		"signer_id": signerID(n.SourceKey), "source_base": n.BaseURL, expiryColumn: time.Now().Add(p.config.Window).UnixMilli(),
+	})
+	if err != nil || updated != 0 {
+		return err
+	}
+	old, err := previous.First[mediaOperation](ctx)
+	if db.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if old.FileID != payload.FileID || old.SourceIdentity != payload.Source {
+		return outbox.Permanent(errors.New("notification retry ticket mismatch"))
+	}
+	if old.State == JobFailed {
+		return errors.New("failed media operation was not restarted")
+	}
+	return nil
 }
 
 func (p *Pipeline) reconcileRemote(ctx context.Context, o mediaOperation) error {
@@ -419,8 +450,11 @@ func (p *Pipeline) RetryNotification(ctx context.Context, file host.File, origin
 	if err != nil {
 		return err
 	}
-	_, err = n.worker.PutVersionedUnique(ctx, reconcileJob+":retry:"+o.AttemptID, reconcileJob,
-		outbox.DefaultSchemaVersion, string(data), time.Now())
+	// A new key bypasses previously acknowledged retry tickets that left the
+	// failed row in place. Outbox also fingerprints the scheduled time.
+	deduplicationKey := reconcileJob + ":retry-v2:" + o.AttemptID + ":" + p.version
+	_, err = n.worker.PutVersionedUnique(ctx, deduplicationKey, reconcileJob,
+		outbox.DefaultSchemaVersion, string(data), time.Unix(0, 0).UTC())
 	return err
 }
 
