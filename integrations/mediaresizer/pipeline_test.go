@@ -32,8 +32,9 @@ var artifactBytes = []byte{
 }
 
 type memoryFiles struct {
-	file host.File
-	inTx bool
+	file        host.File
+	inTx        bool
+	transaction func(context.Context, func(context.Context) error) error
 }
 
 func (f *memoryFiles) GetByID(context.Context, int64) (host.File, error) {
@@ -58,6 +59,9 @@ func (f *memoryFiles) Update(_ context.Context, _ int64, file host.File) error {
 func (f *memoryFiles) RunInTx(ctx context.Context, run func(context.Context) error) error {
 	f.inTx = true
 	defer func() { f.inTx = false }()
+	if f.transaction != nil {
+		return f.transaction(ctx, run)
+	}
 	return run(ctx)
 }
 
@@ -229,16 +233,29 @@ func newFixture(t *testing.T, ctx context.Context, disk *storage.Disk) *fixture 
 			}},
 		}},
 	}
+	f.pipeline = f.pipelineWithArtifactLimit(t, disk, 1000)
+	if err := disk.Put(ctx, originalKey, []byte("original")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.pipeline.Register(f.worker); err != nil || len(f.worker.jobs) != 3 {
+		t.Fatalf("both handlers must use the supplied registry: %v", err)
+	}
+	return f
+}
+
+func (f *fixture) pipelineWithArtifactLimit(t *testing.T, disk *storage.Disk, limit int64) *resizer.Pipeline {
+	t.Helper()
+	owner := *f.files.file.UserID
 	cfg := resizer.Config{
 		Namespace: "host", ProcessorIdentity: "https://processor.invalid", MediaType: "video",
 		Preset:           resizer.Preset{Name: "compressed", Format: "mp4", Width: 32, Height: 32, Quality: 80},
-		MaxArtifactBytes: 1000, Window: time.Hour,
+		MaxArtifactBytes: limit, Window: time.Hour,
 	}
 	version, err := cfg.ProfileVersion(f.client)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.pipeline, err = resizer.New(cfg, resizer.Dependencies{
+	pipeline, err := resizer.New(cfg, resizer.Dependencies{
 		Client: f.client, Files: f.files, Transaction: f.files,
 		ResolveDisk: func(_ context.Context, file host.File) (*storage.Disk, error) {
 			if file.UserID == nil || *file.UserID != owner ||
@@ -263,16 +280,10 @@ func newFixture(t *testing.T, ctx context.Context, disk *storage.Disk) *fixture 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.pipeline.ProfileVersion() != version {
+	if pipeline.ProfileVersion() != version {
 		t.Fatal("boot configuration and registered worker disagree on the strategy ID")
 	}
-	if err := disk.Put(ctx, originalKey, []byte("original")); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.pipeline.Register(f.worker); err != nil || len(f.worker.jobs) != 3 {
-		t.Fatalf("both handlers must use the supplied registry: %v", err)
-	}
-	return f
+	return pipeline
 }
 
 func (f *fixture) admit(ctx context.Context, actor host.UserID) error {
@@ -280,14 +291,19 @@ func (f *fixture) admit(ctx context.Context, actor host.UserID) error {
 }
 
 func (f *fixture) admitAt(ctx context.Context, actor host.UserID, at time.Time) error {
+	job, payload, err := f.admission(actor, at)
+	if err != nil {
+		return err
+	}
+	return job.Handle(ctx, payload)
+}
+
+func (f *fixture) admission(actor host.UserID, at time.Time) (outbox.Job, string, error) {
 	event := f.pipeline.AfterJob(actor)
 	envelope := host.NewAfterProcessPayload(actor, "admin", f.files.file.ID, event.JobName, event.Meta)
 	envelope.FinalizedAt = &at
 	payload, err := host.MarshalAfterProcessPayload(envelope)
-	if err != nil {
-		return err
-	}
-	return f.worker.jobs[event.JobName].Handle(ctx, payload)
+	return f.worker.jobs[event.JobName], payload, err
 }
 
 func (f *fixture) poll(ctx context.Context) error {

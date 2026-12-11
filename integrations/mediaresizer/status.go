@@ -57,7 +57,8 @@ func JobState(ctx context.Context, writer *db.DB, activeTable, failedTable strin
 	ctx = db.Writer(ctx)
 	identifier := strconv.FormatInt(fileID, 10)
 	exists := func(table string) (bool, error) {
-		query := db.Table(table).On(writer).WhereIn("name", []string{AdmissionJob, finalizedAdmissionJob, PollJob})
+		names := []string{AdmissionJob, finalizedAdmissionJob, PollJob, notificationAdmission, reconcileJob}
+		query := db.Table(table).On(writer).WhereIn("name", names)
 		switch writer.Dialect() {
 		case db.Postgres:
 			// Outbox payloads are text and may contain invalid JSON even for

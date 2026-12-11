@@ -47,6 +47,22 @@ func (c goUploadsClient) Submit(ctx context.Context, kind, identity, source stri
 	return response.JobID, err
 }
 
+func (c goUploadsClient) SubmitWithWebhook(
+	ctx context.Context, kind, identity, source, webhook string, preset Preset,
+) (outbox.JobID, error) {
+	body, err := host.MarshalMediaResizerPayload(host.MediaResizerPayload{
+		IdempotencyKey: identity, Type: kind, Source: host.MediaResizerSource{URL: source}, NotifyWebhookURL: webhook,
+		Presets: []host.MediaResizerPreset{{
+			Name: preset.Name, Width: preset.Width, Height: preset.Height, Format: preset.Format, Quality: preset.Quality,
+		}},
+	})
+	if err != nil {
+		return outbox.JobID{}, err
+	}
+	response, err := c.client.SendResize(ctx, host.MediaResizerRequest{TypeMedia: kind, Data: body})
+	return response.JobID, err
+}
+
 func (c goUploadsClient) Poll(ctx context.Context, kind string, id outbox.JobID) (Job, error) {
 	response, err := c.client.GetJob(ctx, host.MediaResizerJobRequest{JobID: id, TypeMedia: kind})
 	if err != nil {

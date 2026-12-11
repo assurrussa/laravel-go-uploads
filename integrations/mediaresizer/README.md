@@ -9,9 +9,11 @@ Applications that keep only originals do not import this module.
    does not send credentials with artifact downloads. A host can alternatively
    supply its own `Client`. Keep tokens in memory, never in job metadata.
 2. Construct a `Pipeline` with a server-selected preset and the existing
-   GoUploads file repository and transaction runner. Supply a `ResolveDisk`
-   callback that checks the file's owner and canonical key, resolves the
-   configured **private Laravel disk**, and rejects obsolete mappings.
+   GoUploads file repository and its paired transaction runner so file updates
+   and Outbox jobs share the Laravel writer transaction. In the Laravel draft
+   runtime the file repository implements `host.TransactionRunner`. Supply a
+   `ResolveDisk` callback that checks the file's owner and canonical key,
+   resolves the configured **private Laravel disk**, and rejects obsolete mappings.
 3. Call `Register` on the existing Outbox worker before starting it. Only attach
    `AfterJob(actor)` to a host-authorized opt-in upload strategy. Always serve
    the original independently of optional derivative processing. The worker
@@ -80,7 +82,21 @@ second worker or passing a bare `context.Background()`:
 return existingOutboxWorker.Run(app.Context(workerContext))
 ```
 
+## Durable completion callbacks
+
+Hosts enabling callback delivery register `NotificationMigration()` with their normal Laravel migrations. Before registering the existing worker, call `pipeline.EnableNotifications` with its Laravel writer, that worker and a `NotificationConfig`. Set a stable external base URL, the Laravel signing key (including available previous keys during rotation), and the processor's webhook secret. Mount `pipeline.ServeSource` at GET/HEAD `{base}/source/{attempt}/{proof}` and `pipeline.ServeWebhook` at POST `{base}/webhook/{attempt}`. Raw request bytes are required for HMAC verification. Apply `MaxWebhookBytes` to the webhook route and permit streaming responses on the source route.
+
+New admissions store an operation and its remote idempotency key before submitting. Keep durable admission enabled on every processor. A verified callback enqueues a worker reconciliation. The worker checks the remote job identity and obtains its current artifact. A slower scheduled reconciliation recovers missed callbacks. The queue window applies before processing and the idle window renews on active source reads or observed processing. On a failed operation the host may call `RetryNotification` after authorizing the saved original. The new attempt invalidates the old source and callback. Existing admissions and poll tickets continue to use their published contracts.
+
+The processor must generate signed artifact links with the same origin as its configured jobs API. A callback delivery can succeed while the application correctly refuses a mismatched artifact origin. If artifact delivery remains unavailable throughout the persistence window, a later authorized retry can request a fresh job.
+
 ## Verify admission retries
+
+The root `make check` runs `test-mediaresizer-sql`, including callback retry
+after an artifact limit change. Run `make test-mediaresizer-sql` from the
+repository root to repeat the SQLite tests. Set `MEDIARESIZER_TEST_POSTGRES`
+and `MEDIARESIZER_TEST_MYSQL` to disposable databases on `127.0.0.1` to
+exercise those engines in the same run.
 
 With a disposable Media Resizer configured as above and listening on loopback,
 run from this module:
