@@ -9,9 +9,11 @@ Applications that keep only originals do not import this module.
    does not send credentials with artifact downloads. A host can alternatively
    supply its own `Client`. Keep tokens in memory, never in job metadata.
 2. Construct a `Pipeline` with a server-selected preset and the existing
-   GoUploads file repository and transaction runner. Supply a `ResolveDisk`
-   callback that checks the file's owner and canonical key, resolves the
-   configured **private Laravel disk**, and rejects obsolete mappings.
+   GoUploads file repository and its paired transaction runner so file updates
+   and Outbox jobs share the Laravel writer transaction. In the Laravel draft
+   runtime the file repository implements `host.TransactionRunner`. Supply a
+   `ResolveDisk` callback that checks the file's owner and canonical key,
+   resolves the configured **private Laravel disk**, and rejects obsolete mappings.
 3. Call `Register` on the existing Outbox worker before starting it. Only attach
    `AfterJob(actor)` to a host-authorized opt-in upload strategy. Always serve
    the original independently of optional derivative processing. The worker

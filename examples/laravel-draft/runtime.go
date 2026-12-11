@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/assurrussa/gouploads/backends/sqluploads"
@@ -38,6 +39,17 @@ type user struct {
 	ID                           int64
 	Email, Password, UploadActor string
 	RememberToken                *string
+}
+
+// Keep the same session identity when the fixture uses Laravel's typed authentication.
+func (u user) AuthIdentifier() string { return strconv.FormatInt(u.ID, 10) }
+func (u user) AuthPassword() string   { return u.Password }
+
+func (u user) AuthRememberToken() string {
+	if u.RememberToken == nil {
+		return ""
+	}
+	return *u.RememberToken
 }
 
 type draft struct {
