@@ -20,150 +20,258 @@ import (
 	laraveloutbox "github.com/assurrussa/laravel-go-uploads/drivers/outbox"
 )
 
-const (
-	dispatchLogTable = "dispatch_contract_log"
-	dispatchJobName  = "probe.dispatch-contract.v1"
-)
+const dispatchLogTable = "dispatch_contract_log"
 
-type dispatchStep struct {
-	Number     int   `json:"number"`
-	PreviousID int64 `json:"previousId,omitempty"`
-	Remaining  []int `json:"remaining,omitempty"`
-	FailAt     int   `json:"failAt,omitempty"`
-}
-
-type dispatchResult struct{ ID int64 }
-
-// A test-only host contract. The worker sees one ordinary registered job and
-// does not know whether a given row came from Then, Chain, or Bulk.
+// These types are host-side test scaffolding. Outbox only receives a registered
+// job name and its input JSON. The deployed host would need to keep old job
+// names and payloads readable for as long as jobs using them can be replayed.
 type stageDispatch func(context.Context, string, string, time.Time) (outbox.JobID, error)
 
-func (put stageDispatch) bulk(ctx context.Context, steps ...dispatchStep) error {
-	for _, step := range steps {
-		payload, err := json.Marshal(step)
+type dispatchJob[In, Out any] struct {
+	name   string
+	writer *db.DB
+	put    stageDispatch
+	run    func(context.Context, In) (Out, error)
+	next   func(context.Context, Out) error
+}
+
+var errDispatchAlreadyCommitted = errors.New("test step already committed")
+
+func (j dispatchJob[In, Out]) Name() string                  { return j.name }
+func (dispatchJob[In, Out]) MaxAttempts() int                { return 1 }
+func (dispatchJob[In, Out]) ExecutionTimeout() time.Duration { return 5 * time.Second }
+
+func (j dispatchJob[In, Out]) Handle(ctx context.Context, payload string) error {
+	var input In
+	if err := json.Unmarshal([]byte(payload), &input); err != nil {
+		return outbox.Permanent(err)
+	}
+	return j.execute(j.writer.Context(ctx), input)
+}
+
+func (j dispatchJob[In, Out]) execute(ctx context.Context, input In) error {
+	return db.Transaction(ctx, func(tx context.Context) error {
+		result, err := j.run(tx, input)
+		if errors.Is(err, errDispatchAlreadyCommitted) {
+			return nil
+		}
+		if err != nil || j.next == nil {
+			return err
+		}
+		return j.next(tx, result)
+	})
+}
+
+// The edge is checked at compile time, before any conversion to a queue job.
+// Build a chain from the tail so each edge keeps both of its Go types.
+func dispatchThen[A, B, C, D any](
+	first dispatchJob[A, B], mapInput func(B) C, next dispatchJob[C, D],
+) dispatchJob[A, B] {
+	first.next = func(ctx context.Context, result B) error {
+		return next.bind(mapInput(result))(ctx)
+	}
+	return first
+}
+
+type dispatchReady func(context.Context) error
+
+func (j dispatchJob[In, Out]) bind(input In) dispatchReady {
+	return func(ctx context.Context) error {
+		payload, err := json.Marshal(input)
 		if err != nil {
 			return err
 		}
-		if _, err := put(ctx, dispatchJobName, string(payload), time.Now()); err != nil {
+		_, err = j.put(ctx, j.name, string(payload), time.Now())
+		return err
+	}
+}
+
+// A chain starts with its first runnable job; successor inputs don't exist yet.
+func dispatchChain[In, Out any](ctx context.Context, first dispatchJob[In, Out], input In) error {
+	return first.bind(input)(ctx)
+}
+
+// Bulk may receive jobs with different input types after each input is bound.
+func dispatchBulk(ctx context.Context, jobs ...dispatchReady) error {
+	for _, enqueue := range jobs {
+		if err := enqueue(ctx); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (put stageDispatch) chain(ctx context.Context, failAt int, steps ...int) error {
-	if len(steps) == 0 {
-		return nil
-	}
-	return put.bulk(ctx, dispatchStep{Number: steps[0], Remaining: steps[1:], FailAt: failAt})
+type dispatchStart struct {
+	Run int `json:"run"`
 }
 
-func dispatchThen[T any](ctx context.Context, put stageDispatch, result T, next func(T) dispatchStep) error {
-	return put.bulk(ctx, next(result))
+type dispatchFollowing struct {
+	Run   int   `json:"run"`
+	RowID int64 `json:"rowId"`
+}
+
+type dispatchLast struct {
+	Run      int   `json:"run"`
+	Previous int64 `json:"previous"`
+}
+
+type dispatchResult struct {
+	Run int
+	ID  int64
+}
+
+type dispatchCheckpoint struct {
+	Run   int
+	LogID int64
+}
+
+func logResult(run int, id int64) dispatchResult { return dispatchResult{Run: run, ID: id} }
+
+func logCheckpoint(run int, id int64) dispatchCheckpoint {
+	return dispatchCheckpoint{Run: run, LogID: id}
+}
+
+func followingInput(r dispatchResult) dispatchFollowing {
+	return dispatchFollowing{Run: r.Run, RowID: r.ID}
+}
+
+func lastInput(r dispatchCheckpoint) dispatchLast {
+	return dispatchLast{Run: r.Run, Previous: r.LogID}
 }
 
 func TestDispatchContractSerializesOnlyRunnableSteps(t *testing.T) {
-	var staged []string
+	type queued struct{ name, payload string }
+	var staged []queued
 	put := stageDispatch(func(_ context.Context, name, payload string, _ time.Time) (outbox.JobID, error) {
-		if name != dispatchJobName {
-			t.Fatalf("job name = %q", name)
-		}
-		staged = append(staged, payload)
+		staged = append(staged, queued{name: name, payload: payload})
 		return outbox.JobID{}, nil
 	})
+	host := dispatchFixture{put: put}
+	jobs := host.jobs()
 	ctx := t.Context()
+	first := jobs.thenStart
 	err := errors.Join(
-		dispatchThen(ctx, put, dispatchResult{ID: 47}, func(r dispatchResult) dispatchStep {
-			return dispatchStep{Number: 2, PreviousID: r.ID}
-		}),
-		put.chain(ctx, 0, 3, 4, 5),
-		put.bulk(ctx, dispatchStep{Number: 6}, dispatchStep{Number: 7}, dispatchStep{Number: 8}),
+		first.next(ctx, dispatchResult{Run: 1, ID: 47}),
+		dispatchChain(ctx, jobs.chainStart, dispatchStart{Run: 1}),
+		dispatchBulk(ctx,
+			jobs.bulkA.bind(dispatchStart{Run: 1}),
+			jobs.bulkB.bind(dispatchLast{Run: 1}),
+			jobs.bulkC.bind(dispatchStart{Run: 1}),
+		),
 	)
-	if err != nil || len(staged) != 5 {
-		t.Fatalf("staged %d jobs: %v", len(staged), err)
+	want := []queued{
+		{name: "probe.then-finish.v1", payload: `{"run":1,"rowId":47}`},
+		{name: "probe.chain-start.v1", payload: `{"run":1}`},
+		{name: "probe.bulk-a.v1", payload: `{"run":1}`},
+		{name: "probe.bulk-b.v1", payload: `{"run":1,"previous":0}`},
+		{name: "probe.bulk-c.v1", payload: `{"run":1}`},
 	}
-	got := make([]dispatchStep, len(staged))
-	for i, payload := range staged {
-		if err := json.Unmarshal([]byte(payload), &got[i]); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if got[0].Number != 2 || got[0].PreviousID != 47 ||
-		got[1].Number != 3 || !slices.Equal(got[1].Remaining, []int{4, 5}) {
-		t.Fatalf("typed Then or Chain payload incorrect: %+v", got)
-	}
-	for i, step := range got[2:] {
-		if step.Number != i+6 || step.PreviousID != 0 || len(step.Remaining) != 0 {
-			t.Fatalf("Bulk unexpectedly depends on another job: %+v", step)
-		}
+	if err != nil || !slices.Equal(staged, want) {
+		t.Fatalf("staged %v, want %v: %v", staged, want, err)
 	}
 }
 
-type dispatchLogJob struct {
+type dispatchFixture struct {
 	writer     *db.DB
 	put        stageDispatch
-	deliveries *[3]atomic.Int32
+	deliveries *[3][6]atomic.Int32
 }
 
-func (dispatchLogJob) Name() string                    { return dispatchJobName }
-func (dispatchLogJob) MaxAttempts() int                { return 1 }
-func (dispatchLogJob) ExecutionTimeout() time.Duration { return 5 * time.Second }
-
-func (j dispatchLogJob) Handle(ctx context.Context, payload string) error {
-	var step dispatchStep
-	if err := json.Unmarshal([]byte(payload), &step); err != nil {
-		return outbox.Permanent(err)
-	}
-	if j.deliveries != nil && (step.Number == 1 || step.Number == 2) {
-		j.deliveries[step.Number].Add(1)
-	}
-	return j.run(j.writer.Context(ctx), step)
+type dispatchJobs struct {
+	all        []outbox.Job
+	thenStart  dispatchJob[dispatchStart, dispatchResult]
+	chainStart dispatchJob[dispatchStart, dispatchResult]
+	failStart  dispatchJob[dispatchStart, dispatchResult]
+	bulkA      dispatchJob[dispatchStart, dispatchResult]
+	bulkB      dispatchJob[dispatchLast, dispatchResult]
+	bulkC      dispatchJob[dispatchStart, dispatchResult]
 }
 
-func (j dispatchLogJob) run(ctx context.Context, step dispatchStep) error {
-	return db.Transaction(ctx, func(tx context.Context) error {
-		if step.PreviousID != 0 {
-			prev, err := db.Table(dispatchLogTable).WhereEq("id", step.PreviousID).First[dispatchRow](tx)
-			if err != nil || prev.ID != step.PreviousID || prev.Step != step.Number-1 {
-				return errors.New("preceding step not committed")
+func (f dispatchFixture) jobs() dispatchJobs {
+	thenFinish := newDispatchJob(
+		f, "then-finish", 2, func(i dispatchFollowing) (int, int64) { return i.Run, i.RowID }, logResult, false,
+	)
+	thenStart := dispatchThen(f.start("then-start", 1), followingInput, thenFinish)
+	chainLast := f.last("chain-last", 5)
+	chainMiddle := dispatchThen(f.middle("chain-middle", 4, false), lastInput, chainLast)
+	chainStart := dispatchThen(f.start("chain-start", 3), followingInput, chainMiddle)
+	failLast := f.last("fail-last", 15)
+	failMiddle := dispatchThen(f.middle("fail-middle", 14, true), lastInput, failLast)
+	failStart := dispatchThen(f.start("fail-start", 13), followingInput, failMiddle)
+	bulkA := f.start("bulk-a", 6)
+	bulkB := f.last("bulk-b", 7)
+	bulkC := f.start("bulk-c", 8)
+	return dispatchJobs{
+		all: []outbox.Job{
+			thenStart, thenFinish, chainStart, chainMiddle, chainLast, failStart, failMiddle, failLast, bulkA, bulkB, bulkC,
+		},
+		thenStart: thenStart, chainStart: chainStart, failStart: failStart,
+		bulkA: bulkA, bulkB: bulkB, bulkC: bulkC,
+	}
+}
+
+func (f dispatchFixture) start(name string, step int) dispatchJob[dispatchStart, dispatchResult] {
+	return newDispatchJob(f, name, step, func(i dispatchStart) (int, int64) { return i.Run, 0 }, logResult, false)
+}
+
+func (f dispatchFixture) middle(name string, step int, fail bool) dispatchJob[dispatchFollowing, dispatchCheckpoint] {
+	return newDispatchJob(f, name, step, func(i dispatchFollowing) (int, int64) { return i.Run, i.RowID }, logCheckpoint, fail)
+}
+
+func (f dispatchFixture) last(name string, step int) dispatchJob[dispatchLast, dispatchResult] {
+	return newDispatchJob(f, name, step, func(i dispatchLast) (int, int64) { return i.Run, i.Previous }, logResult, false)
+}
+
+func newDispatchJob[I, O any](
+	f dispatchFixture, name string, step int, parent func(I) (int, int64), result func(int, int64) O, fail bool,
+) dispatchJob[I, O] {
+	return dispatchJob[I, O]{
+		name: "probe." + name + ".v1", writer: f.writer, put: f.put,
+		run: func(ctx context.Context, input I) (O, error) {
+			run, previous := parent(input)
+			if run < 1 || run > 2 {
+				var zero O
+				return zero, outbox.Permanent(errors.New("unknown fixture run"))
 			}
-		}
-		row := db.Table(dispatchLogTable)
-		n, err := row.InsertOrIgnore(tx, db.Values{"step": step.Number, "previous_id": step.PreviousID})
-		if err != nil || n == 0 {
-			// A replay after the handler committed but before acknowledgement
-			// must not stage a second child. The log and child share the commit.
-			return err
-		}
-		if step.Number == step.FailAt {
-			return outbox.Permanent(errors.New("test step failed permanently"))
-		}
-		entry, err := row.WhereEq("step", step.Number).First[dispatchRow](tx)
-		if err != nil {
-			return err
-		}
-		return j.scheduleNext(tx, step, dispatchResult{ID: entry.ID})
-	})
+			if f.deliveries != nil && step <= 5 {
+				f.deliveries[run][step].Add(1)
+			}
+			id, err := writeDispatchStep(ctx, run, step, previous, fail)
+			if err != nil {
+				var zero O
+				return zero, err
+			}
+			return result(run, id), nil
+		},
+	}
 }
 
-func (j dispatchLogJob) scheduleNext(ctx context.Context, step dispatchStep, result dispatchResult) error {
-	if step.Number == 1 {
-		return dispatchThen(ctx, j.put, result, func(r dispatchResult) dispatchStep {
-			return dispatchStep{Number: 2, PreviousID: r.ID}
-		})
-	}
-	if len(step.Remaining) == 0 {
-		return nil
-	}
-	return dispatchThen(ctx, j.put, result, func(r dispatchResult) dispatchStep {
-		return dispatchStep{
-			Number: step.Remaining[0], PreviousID: r.ID, Remaining: step.Remaining[1:], FailAt: step.FailAt,
+func writeDispatchStep(ctx context.Context, run, step int, previousID int64, fail bool) (int64, error) {
+	if previousID != 0 {
+		prev, err := db.Table(dispatchLogTable).WhereEq("id", previousID).First[dispatchRow](ctx)
+		if err != nil || prev.ID != previousID || prev.Run != run || prev.Step != step-1 {
+			return 0, errors.New("preceding step not committed")
 		}
-	})
+	}
+	row := db.Table(dispatchLogTable)
+	n, err := row.InsertOrIgnore(ctx, db.Values{"run": run, "step": step, "previous_id": previousID})
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		// A replay after commit must not stage a second child.
+		return 0, errDispatchAlreadyCommitted
+	}
+	if fail {
+		return 0, outbox.Permanent(errors.New("test step failed permanently"))
+	}
+	entry, err := row.WhereEq("run", run).WhereEq("step", step).First[dispatchRow](ctx)
+	return entry.ID, err
 }
 
 type dispatchRow struct {
 	ID         int64
+	Run        int
 	Step       int
 	PreviousID int64
 }
@@ -202,44 +310,49 @@ func testLaravelDispatchContracts(t *testing.T, engine string) {
 	openWorker := prepareNativeOutbox(t, ctx, engine, dsn, pool.Pool())
 	if err := schema.Create(ctx, dispatchLogTable, func(b *schema.Blueprint) {
 		b.ID()
-		b.Integer("step").Unique()
+		b.Integer("run")
+		b.Integer("step")
+		b.Unique("run", "step")
 		b.BigInteger("previous_id")
 	}); err != nil {
 		t.Fatal(err)
 	}
 
 	initial := open()
-	first := newDispatchLogJob(t, initial)
+	first := newDispatchFixture(t, initial).jobs()
 	stageDispatchProbe(t, initial.Context(t.Context()), first)
 	if err := initial.Close(); err != nil {
 		t.Fatal(err)
 	}
 	// Same durable tables, but a fresh writer, handler and Outbox worker.
-	next := newDispatchLogJob(t, open())
-	var deliveries [3]atomic.Int32
+	next := newDispatchFixture(t, open())
+	var deliveries [3][6]atomic.Int32
 	next.deliveries = &deliveries
-	serveDispatchProbe(t, ctx, openWorker(), next)
-	if parent, child := deliveries[1].Load(), deliveries[2].Load(); parent != 1 || child != 1 {
-		t.Fatalf("expected one replay of step 1 and only one delivery of step 2, got %d and %d", parent, child)
+	serveDispatchProbe(t, ctx, openWorker(), next.jobs().all)
+	for run, steps := range map[int][]int{1: {1, 2, 3, 4, 5}, 2: {3, 4, 5}} {
+		for _, step := range steps {
+			if got := deliveries[run][step].Load(); got != 1 {
+				t.Fatalf("replacement worker deliveries for run %d step %d: %d, want one", run, step, got)
+			}
+		}
 	}
 	verifyDispatchLog(t, ctx)
 }
 
-func newDispatchLogJob(t *testing.T, conn *db.DB) dispatchLogJob {
+func newDispatchFixture(t *testing.T, conn *db.DB) dispatchFixture {
 	t.Helper()
 	put, err := laraveloutbox.NewProducer(conn, nativeJobs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return dispatchLogJob{writer: conn, put: put.Put}
+	return dispatchFixture{writer: conn, put: put.Put}
 }
 
-func stageDispatchProbe(t *testing.T, ctx context.Context, first dispatchLogJob) {
+func stageDispatchProbe(t *testing.T, ctx context.Context, first dispatchJobs) {
 	t.Helper()
-	root := dispatchStep{Number: 1}
 	abort := errors.New("discard test transaction")
 	err := db.Transaction(ctx, func(tx context.Context) error {
-		if err := first.run(tx, root); err != nil {
+		if err := first.thenStart.execute(tx, dispatchStart{Run: 1}); err != nil {
 			return err
 		}
 		requireNativeCount(t, tx, dispatchLogTable, 1)
@@ -253,26 +366,34 @@ func stageDispatchProbe(t *testing.T, ctx context.Context, first dispatchLogJob)
 	requireNativeCount(t, ctx, nativeJobs, 0)
 	if err := db.Transaction(ctx, func(tx context.Context) error {
 		return errors.Join(
-			first.put.bulk(tx, root),
-			first.put.chain(tx, 0, 3, 4, 5),
-			first.put.chain(tx, 14, 13, 14, 15),
-			first.put.bulk(tx, dispatchStep{Number: 6}, dispatchStep{Number: 7}, dispatchStep{Number: 8}),
+			first.thenStart.bind(dispatchStart{Run: 1})(tx),
+			dispatchChain(tx, first.chainStart, dispatchStart{Run: 1}),
+			dispatchChain(tx, first.chainStart, dispatchStart{Run: 2}),
+			dispatchChain(tx, first.failStart, dispatchStart{Run: 1}),
+			dispatchBulk(tx,
+				first.bulkA.bind(dispatchStart{Run: 1}),
+				first.bulkB.bind(dispatchLast{Run: 1}),
+				first.bulkC.bind(dispatchStart{Run: 1}),
+			),
 		)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	requireNativeCount(t, ctx, nativeJobs, 6)
-	// Execute the first handler, leave its already queued entry unacknowledged,
-	// and discard this writer. A replacement will replay it and see the child.
-	if err := first.run(ctx, root); err != nil {
+	requireNativeCount(t, ctx, nativeJobs, 7)
+	// Commit both a Then parent and the second chain parent without acknowledging
+	// their queue records, then discard the writer before replay.
+	if err := first.thenStart.execute(ctx, dispatchStart{Run: 1}); err != nil {
 		t.Fatal(err)
 	}
-	requireNativeCount(t, ctx, nativeJobs, 7)
+	if err := first.chainStart.execute(ctx, dispatchStart{Run: 2}); err != nil {
+		t.Fatal(err)
+	}
+	requireNativeCount(t, ctx, nativeJobs, 9)
 }
 
-func serveDispatchProbe(t *testing.T, ctx context.Context, worker *outbox.Service, job dispatchLogJob) {
+func serveDispatchProbe(t *testing.T, ctx context.Context, worker *outbox.Service, jobs []outbox.Job) {
 	t.Helper()
-	if err := worker.RegisterJobs(job); err != nil {
+	if err := worker.RegisterJobs(jobs...); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -311,34 +432,39 @@ func verifyDispatchLog(t *testing.T, ctx context.Context) {
 	t.Helper()
 	const failedTable = "jobs_failed"
 	requireNativeCount(t, ctx, failedTable, 1)
-	failed, err := db.Table(failedTable).First[struct{ Payload string }](ctx)
+	failed, err := db.Table(failedTable).First[struct{ Name, Payload string }](ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var failedStep dispatchStep
-	if err := json.Unmarshal([]byte(failed.Payload), &failedStep); err != nil || failedStep.Number != 14 {
-		t.Fatalf("expected step 14 in the DLQ, got %d: %v", failedStep.Number, err)
+	var failedStep dispatchFollowing
+	if err := json.Unmarshal([]byte(failed.Payload), &failedStep); err != nil || failed.Name != "probe.fail-middle.v1" {
+		t.Fatalf("expected failing middle job in the DLQ, got %q: %v", failed.Name, err)
 	}
 	rows, err := db.Table(dispatchLogTable).OrderBy("id").Get[dispatchRow](ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	indexed := make(map[int]dispatchRow, len(rows))
+	indexed := make(map[[2]int]dispatchRow, len(rows))
 	for _, row := range rows {
-		indexed[row.Step] = row
+		indexed[[2]int{row.Run, row.Step}] = row
 	}
-	if len(rows) != 9 || len(indexed) != 9 {
-		t.Fatalf("expected nine unique successful steps: %+v", rows)
+	if failedStep.Run != 1 || failedStep.RowID == 0 || failedStep.RowID != indexed[[2]int{1, 13}].ID {
+		t.Fatalf("failed middle job lost its preceding row ID: %+v", failedStep)
 	}
-	for _, step := range []int{2, 4, 5} {
-		current, previous := indexed[step], indexed[step-1]
-		if previous.ID <= 0 || current.ID <= previous.ID || current.PreviousID != previous.ID {
-			t.Fatalf("step %d must follow the committed predecessor: %+v", step, rows)
+	if len(rows) != 12 || len(indexed) != 12 {
+		t.Fatalf("expected twelve unique successful steps: %+v", rows)
+	}
+	for run, steps := range map[int][]int{1: {2, 4, 5}, 2: {4, 5}} {
+		for _, step := range steps {
+			current, previous := indexed[[2]int{run, step}], indexed[[2]int{run, step - 1}]
+			if previous.ID <= 0 || current.ID <= previous.ID || current.PreviousID != previous.ID {
+				t.Fatalf("run %d step %d must follow its own committed predecessor: %+v", run, step, rows)
+			}
 		}
 	}
-	for _, step := range []int{1, 3, 6, 7, 8, 13} {
-		if row := indexed[step]; row.ID <= 0 || row.PreviousID != 0 {
-			t.Fatalf("missing or unexpectedly dependent step %d: %+v", step, rows)
+	for _, key := range [][2]int{{1, 1}, {1, 3}, {1, 6}, {1, 7}, {1, 8}, {1, 13}, {2, 3}} {
+		if row := indexed[key]; row.ID <= 0 || row.PreviousID != 0 {
+			t.Fatalf("missing or unexpectedly dependent run/step %v: %+v", key, rows)
 		}
 	}
 }
