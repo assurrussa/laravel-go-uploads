@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/assurrussa/gouploads/host"
@@ -26,7 +27,7 @@ const (
 
 // Preset is the subset of processor settings used by this pipeline.
 type Preset struct {
-	Name, Format           string
+	Name, Format, Fit      string
 	Width, Height, Quality int
 }
 
@@ -82,15 +83,24 @@ type Config struct {
 	// ProcessorIdentity is a stable, non-secret identifier for the endpoint.
 	// For an existing #120 deployment use its exact configured endpoint.
 	Namespace, ProcessorIdentity, MediaType string
-	Preset                                  Preset
-	MaxArtifactBytes                        int64
-	Window                                  time.Duration
+	// Preset and Namespace retain the legacy single-output profile.
+	Preset Preset
+	// Presets enables token-only callback admission. Each name is unique.
+	Presets []Preset
+	// Primary names the main result. It defaults to the first configured preset.
+	Primary string
+	// ProfileID distinguishes host profiles with the same media settings.
+	ProfileID        string
+	MaxArtifactBytes int64
+	Window           time.Duration
 }
 
 type Dependencies struct {
 	Client      Client
 	Files       Files
 	Transaction host.TransactionRunner
+	// TransactionJobs stages jobs on the same transaction as a host write.
+	TransactionJobs outbox.Putter
 	// ResolveDisk maps only authoritative finalized files to the correct
 	// private Laravel disk. It must check the original's owner/key prefix,
 	// allowlisted field, and disk visibility, and must not use the TUS spool.
@@ -99,8 +109,18 @@ type Dependencies struct {
 	ResolveDisk func(ctx context.Context, file host.File) (*storage.Disk, error)
 	// ActorID maps the durable host owner to its upload actor identity.
 	ActorID func(int64) host.UserID
+	// BeforeReady runs on the same writer transaction, once all variants
+	// are committed. Use it to switch a host record and enqueue cleanup.
+	BeforeReady func(context.Context, host.File, ReadyResult) error
 	// OnReady optionally notifies the host after the derivative commits.
 	OnReady func(ctx context.Context, file host.File)
+}
+
+// ReadyResult contains the complete set of checked files for one original.
+type ReadyResult struct {
+	SourceKey string
+	Primary   string
+	Variants  map[string]host.FilePreset
 }
 
 type Pipeline struct {
@@ -121,6 +141,7 @@ func New(cfg Config, deps Dependencies) (*Pipeline, error) {
 	if err != nil {
 		return nil, err
 	}
+	cfg.Presets = slices.Clone(cfg.Presets)
 	return &Pipeline{config: cfg, deps: deps, spec: append([]byte(nil), spec...), version: version}, nil
 }
 
@@ -132,6 +153,9 @@ func (cfg Config) ProfileVersion(client Client) (string, error) {
 }
 
 func (cfg Config) profile(client Client) ([]byte, string, error) {
+	if len(cfg.Presets) != 0 {
+		return cfg.tokenProfile(client)
+	}
 	if cfg.Namespace == "" || cfg.ProcessorIdentity == "" || cfg.Preset.Name == "" ||
 		cfg.MaxArtifactBytes <= 0 || cfg.MaxArtifactBytes == math.MaxInt64 || cfg.Window <= 0 ||
 		cfg.Preset.Width <= 0 || cfg.Preset.Height <= 0 ||
@@ -149,6 +173,65 @@ func (cfg Config) profile(client Client) ([]byte, string, error) {
 	_, _ = fmt.Fprintf(hash, "%s\x00%s\x00%d\x00%d\x00", cfg.Namespace, cfg.ProcessorIdentity, cfg.MaxArtifactBytes, cfg.Window)
 	_, _ = hash.Write(spec)
 	return spec, fmt.Sprintf("starter-%s-process-%x", cfg.MediaType, hash.Sum(nil)[:16]), nil
+}
+
+func (cfg Config) tokenProfile(client Client) ([]byte, string, error) {
+	if cfg.ProcessorIdentity == "" || cfg.MaxArtifactBytes <= 0 ||
+		cfg.MaxArtifactBytes == math.MaxInt64 || cfg.Window <= 0 {
+		return nil, "", errors.New("incomplete token media profile")
+	}
+	profile, ok := client.(profileClient)
+	if !ok {
+		return nil, "", errors.New("processor client does not support token profiles")
+	}
+	seen := make(map[string]bool, len(cfg.Presets))
+	for _, preset := range cfg.Presets {
+		if preset.Name == "" || seen[preset.Name] || preset.Width <= 0 || preset.Height <= 0 ||
+			!supportedPreset(cfg.MediaType, preset.Format) || !validFit(cfg.MediaType, preset.Fit) {
+			return nil, "", errors.New("invalid or duplicate media preset")
+		}
+		seen[preset.Name] = true
+	}
+	primary := cfg.primary()
+	if !seen[primary] {
+		return nil, "", errors.New("main media preset is not configured")
+	}
+	spec, err := profile.CanonicalPresets(cfg.MediaType, cfg.Presets)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(spec) == 0 {
+		return nil, "", errors.New("empty canonical media specification")
+	}
+	hash := sha256.New()
+	_, _ = fmt.Fprintf(hash, "token-profile-v1\x00%s\x00%s\x00%s\x00%d\x00%d\x00",
+		cfg.ProfileID, primary, cfg.ProcessorIdentity, cfg.MaxArtifactBytes, cfg.Window)
+	_, _ = hash.Write(spec)
+	return spec, fmt.Sprintf("flint-%s-process-%x", cfg.MediaType, hash.Sum(nil)[:16]), nil
+}
+
+func validFit(mediaType, fit string) bool {
+	if fit == "" {
+		return true
+	}
+	return mediaType == "image" && slices.Contains([]string{"cover", "contain", "fill", "inside", "outside"}, fit)
+}
+
+func (cfg Config) primary() string {
+	if len(cfg.Presets) == 0 {
+		return cfg.Preset.Name
+	}
+	if cfg.Primary != "" {
+		return cfg.Primary
+	}
+	return cfg.Presets[0].Name
+}
+
+func (cfg Config) outputs() []Preset {
+	if len(cfg.Presets) == 0 {
+		return []Preset{cfg.Preset}
+	}
+	return cfg.Presets
 }
 
 func supportedPreset(mediaType, format string) bool {
@@ -185,7 +268,7 @@ func RegisterProfiles(worker Worker, profiles ...*Pipeline) error {
 	byVersion := make(map[string]*Pipeline, len(profiles))
 	strategies := make(map[string]bool, len(profiles))
 	for _, profile := range profiles {
-		if profile == nil || profile.version == "" {
+		if profile == nil || profile.version == "" || (profile.tokenProfile() && profile.notifications == nil) {
 			return errors.New("invalid configured media profile")
 		}
 		if _, exists := byVersion[profile.version]; exists {
@@ -234,9 +317,15 @@ func (p *Pipeline) original(ctx context.Context, file host.File) (*storage.Disk,
 	return disk, main.RelativePath, nil
 }
 
+func (p *Pipeline) tokenProfile() bool { return len(p.config.Presets) != 0 }
+
 func (p *Pipeline) identity(id int64, key string) string {
 	hash := sha256.New()
-	_, _ = fmt.Fprintf(hash, "%s\x00%d\x00%s\x00", p.config.Namespace, id, key)
+	if p.tokenProfile() {
+		_, _ = fmt.Fprintf(hash, "token-profile-v1\x00%s\x00%s\x00%d\x00%s\x00", p.config.ProfileID, p.config.primary(), id, key)
+	} else {
+		_, _ = fmt.Fprintf(hash, "%s\x00%d\x00%s\x00", p.config.Namespace, id, key)
+	}
 	_, _ = hash.Write(p.spec)
 	return fmt.Sprintf("flint-%x", hash.Sum(nil))
 }

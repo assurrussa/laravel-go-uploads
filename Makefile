@@ -38,7 +38,7 @@ test-mediaresizer-sql:
 	  cp go.mod "$$tmp/test.mod"; \
 	  cp go.sum "$$tmp/test.sum"; \
 	  GOWORK=off $(GO) test -count=1 -mod=mod -modfile="$$tmp/test.mod" \
-	    pipeline_test.go status_database_test.go notification_database_test.go
+	    pipeline_test.go status_database_test.go notification_database_test.go token_database_test.go
 
 vet:
 	$(GO) vet $(GO_PACKAGES)

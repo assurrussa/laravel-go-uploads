@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path"
@@ -20,7 +21,7 @@ func (p *Pipeline) save(ctx context.Context, ticket ticket, artifact Artifact) e
 	if ticket.IdempotencyKey == "" || ticket.Profile != artifact.Preset || contentType == "" {
 		return errors.New("invalid media artifact configuration")
 	}
-	name, output := derivativeKey(ticket.SourceKey, ticket.IdempotencyKey, ticket.OutputFormat)
+	name, output := p.artifactKey(ticket.SourceKey, ticket.IdempotencyKey, ticket.Profile, ticket.OutputFormat)
 	preset := host.PresetName(name)
 	file, err := p.deps.Files.GetByID(ctx, ticket.FileID)
 	if err != nil || file.ID != ticket.FileID {
@@ -160,6 +161,15 @@ func (p *Pipeline) commitDerivative(ctx context.Context, ticket ticket, info hos
 		if err := p.deps.Files.Update(ctx, file.ID, file); err != nil {
 			return err
 		}
+		result := p.readyVariants(file, ticket.SourceKey)
+		if len(result.Variants) == 0 {
+			return nil
+		}
+		if p.deps.BeforeReady != nil {
+			if err := p.deps.BeforeReady(ctx, file, result); err != nil {
+				return err
+			}
+		}
 		committed = file
 		return p.completeCommit(ctx, ticket)
 	})
@@ -206,11 +216,43 @@ func (p *Pipeline) ReadyDerivative(ctx context.Context, file host.File, original
 }
 
 func (p *Pipeline) readyDerivativeForKey(file host.File, key string) string {
-	cfg := p.config
-	name, output := derivativeKey(key, p.identity(file.ID, key), cfg.Preset.Format)
-	preset := file.GetData().Presets[host.PresetName(name)]
-	if !committedDerivative(preset, name, output, artifactType(cfg.Preset.Format), cfg.MediaType) {
-		return ""
+	result := p.readyVariants(file, key)
+	return result.Variants[result.Primary].RelativePath
+}
+
+func (p *Pipeline) artifactKey(original, identity, name, format string) (presetName, key string) {
+	if p.tokenProfile() {
+		identity += "\x00" + name
 	}
-	return output
+	return derivativeKey(original, identity, format)
+}
+
+// ReadyVariants reads a complete set of validated variants for a file the
+// host has already authorized. sourceKey identifies the admitted original;
+// it can still be used after the host promotes a variant to the main file.
+func (p *Pipeline) ReadyVariants(_ context.Context, file host.File, sourceKey string) (ReadyResult, error) {
+	if file.ID <= 0 || file.DeletedAt.Valid || file.BlockCause != nil || !file.IsUploadCompleted() ||
+		host.GetFileType(file.FileType) != p.config.MediaType || sourceKey == "." || !fs.ValidPath(sourceKey) {
+		return ReadyResult{}, nil
+	}
+	return p.readyVariants(file, sourceKey), nil
+}
+
+func (p *Pipeline) readyVariants(file host.File, key string) ReadyResult {
+	outputs := p.config.outputs()
+	if len(outputs) == 0 {
+		return ReadyResult{}
+	}
+	identity := p.identity(file.ID, key)
+	stored := file.GetData().Presets
+	variants := make(map[string]host.FilePreset, len(outputs))
+	for _, spec := range outputs {
+		name, output := p.artifactKey(key, identity, spec.Name, spec.Format)
+		preset := stored[host.PresetName(name)]
+		if !committedDerivative(preset, name, output, artifactType(spec.Format), p.config.MediaType) {
+			return ReadyResult{}
+		}
+		variants[spec.Name] = preset
+	}
+	return ReadyResult{SourceKey: key, Primary: p.config.primary(), Variants: variants}
 }

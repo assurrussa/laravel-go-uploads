@@ -46,7 +46,7 @@ type notificationWorker struct {
 func (w *notificationWorker) PutVersionedUnique(
 	_ context.Context, key, name string, _ outbox.SchemaVersion, body string, due time.Time,
 ) (outbox.UniquePutResult, error) {
-	if name != "mediaresizer.reconcile" {
+	if name != "mediaresizer.reconcile" && name != "mediaresizer.admit.notified" {
 		return outbox.UniquePutResult{}, fmt.Errorf("unexpected job: %s", name)
 	}
 	if key == w.ackedRetry {

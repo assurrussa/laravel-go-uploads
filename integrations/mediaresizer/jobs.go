@@ -34,6 +34,36 @@ type admission struct {
 	notified       bool
 }
 
+// Enqueue schedules a host-authorized committed file within the current
+// Laravel writer transaction. Remote admission is always done by the worker.
+func (p *Pipeline) Enqueue(ctx context.Context, fileID int64) error {
+	n := p.notifications
+	if n == nil || p.deps.TransactionJobs == nil || !n.writer.Within(ctx).InTransaction() {
+		return errors.New("media enqueue requires a transaction on the Laravel writer")
+	}
+	file, err := p.deps.Files.GetByID(ctx, fileID)
+	if err != nil {
+		return err
+	}
+	if file.ID != fileID || file.UserID == nil || *file.UserID <= 0 || file.CreatedAt.IsZero() {
+		return errors.New("invalid committed media file")
+	}
+	actor := p.deps.ActorID(*file.UserID)
+	if actor.IsZero() {
+		return errors.New("invalid committed media owner")
+	}
+	event := host.NewAfterProcessPayload(actor, host.UserTypeAdmin, fileID, notificationAdmission,
+		map[string]any{"profileVersion": p.version})
+	finalized := file.CreatedAt.UTC()
+	event.FinalizedAt = &finalized
+	payload, err := host.MarshalAfterProcessPayload(event)
+	if err != nil {
+		return err
+	}
+	_, err = p.deps.TransactionJobs.Put(ctx, notificationAdmission, payload, finalized)
+	return err
+}
+
 func (a *admission) Name() string {
 	if a.notified {
 		return notificationAdmission
