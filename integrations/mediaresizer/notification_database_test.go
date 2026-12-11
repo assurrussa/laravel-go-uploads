@@ -266,13 +266,17 @@ func checkIncreasedArtifactLimit(t *testing.T, writer *db.DB) {
 		}
 	}
 	configure(16)
-	if err := f.admit(ctx, f.actor); err != nil {
+	oldAdmission, oldAdmissionPayload, err := f.admission(f.actor, f.files.file.CreatedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := oldAdmission.Handle(ctx, oldAdmissionPayload); err != nil {
 		t.Fatal(err)
 	}
 	oldAttempt := path.Base(path.Dir(f.client.source))
 	oldWatch := worker.enqueued["mediaresizer.reconcile:watch:"+oldAttempt]
 	job := worker.jobs["mediaresizer.reconcile"]
-	err := job.Handle(ctx, oldWatch)
+	err = job.Handle(ctx, oldWatch)
 	if _, deferred := outbox.DeferTime(err); !deferred || !strings.Contains(err.Error(), "exceeds the configured size") {
 		t.Fatalf("first attempt should defer after exceeding the artifact limit: %v", err)
 	}
@@ -306,6 +310,18 @@ func checkIncreasedArtifactLimit(t *testing.T, writer *db.DB) {
 	attempt := path.Base(path.Dir(f.client.source))
 	if attempt == oldAttempt || f.client.submitted != 2 {
 		t.Fatalf("retry should submit a new attempt: changed=%t submits=%d", attempt != oldAttempt, f.client.submitted)
+	}
+	// Model the interval before the replacement's remote ID is recorded.
+	// A replay of the original admission still runs with the previous profile.
+	operation := db.Table("gouploads_media_operations").WhereEq("attempt_id", attempt)
+	if _, err := operation.Update(ctx, db.Values{"remote_id": ""}); err != nil {
+		t.Fatal(err)
+	}
+	if err := oldAdmission.Handle(ctx, oldAdmissionPayload); err != nil || f.client.submitted != 2 {
+		t.Fatalf("old admission reached the new attempt: submits=%d err=%v", f.client.submitted, err)
+	}
+	if _, err := operation.Update(ctx, db.Values{"remote_id": f.client.id.String()}); err != nil {
+		t.Fatal(err)
 	}
 	if err := job.Handle(ctx, worker.enqueued["mediaresizer.reconcile:watch:"+attempt]); err != nil {
 		t.Fatal(err)

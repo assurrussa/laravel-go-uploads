@@ -157,10 +157,11 @@ func (p *Pipeline) admitNotification(ctx context.Context, file host.File, finali
 }
 
 func (p *Pipeline) submitOperation(ctx context.Context, o mediaOperation) error {
-	n := p.notifications
-	if o.State == stateReady || o.State == JobFailed {
+	// A replayed admission can find a successor installed by another profile.
+	if o.ProfileVersion != p.version || o.State == stateReady || o.State == JobFailed {
 		return nil
 	}
+	n := p.notifications
 	if o.RemoteID != "" {
 		return n.enqueue(ctx, o, "watch", time.Now().Add(n.ReconcileEvery))
 	}

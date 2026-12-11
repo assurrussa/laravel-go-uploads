@@ -291,14 +291,19 @@ func (f *fixture) admit(ctx context.Context, actor host.UserID) error {
 }
 
 func (f *fixture) admitAt(ctx context.Context, actor host.UserID, at time.Time) error {
+	job, payload, err := f.admission(actor, at)
+	if err != nil {
+		return err
+	}
+	return job.Handle(ctx, payload)
+}
+
+func (f *fixture) admission(actor host.UserID, at time.Time) (outbox.Job, string, error) {
 	event := f.pipeline.AfterJob(actor)
 	envelope := host.NewAfterProcessPayload(actor, "admin", f.files.file.ID, event.JobName, event.Meta)
 	envelope.FinalizedAt = &at
 	payload, err := host.MarshalAfterProcessPayload(envelope)
-	if err != nil {
-		return err
-	}
-	return f.worker.jobs[event.JobName].Handle(ctx, payload)
+	return f.worker.jobs[event.JobName], payload, err
 }
 
 func (f *fixture) poll(ctx context.Context) error {
