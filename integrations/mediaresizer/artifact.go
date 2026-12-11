@@ -88,6 +88,9 @@ func (p *Pipeline) reserveDerivative(ctx context.Context, ticket ticket, info ho
 	needsWrite := false
 	err := p.deps.Transaction.RunInTx(ctx, func(ctx context.Context) error {
 		needsWrite = false
+		if owned, err := p.lockCommit(ctx, ticket); err != nil || !owned {
+			return err
+		}
 		file, err := p.deps.Files.GetByIDForUpdate(ctx, ticket.FileID)
 		if err != nil || file.ID != ticket.FileID {
 			return err
@@ -124,6 +127,9 @@ func (p *Pipeline) commitDerivative(ctx context.Context, ticket ticket, info hos
 	var committed host.File
 	err := p.deps.Transaction.RunInTx(ctx, func(ctx context.Context) error {
 		committed = host.File{}
+		if owned, err := p.lockCommit(ctx, ticket); err != nil || !owned {
+			return err
+		}
 		file, err := p.deps.Files.GetByIDForUpdate(ctx, ticket.FileID)
 		if err != nil || file.ID != ticket.FileID {
 			return err
@@ -155,7 +161,7 @@ func (p *Pipeline) commitDerivative(ctx context.Context, ticket ticket, info hos
 			return err
 		}
 		committed = file
-		return nil
+		return p.completeCommit(ctx, ticket)
 	})
 	if err == nil && committed.ID > 0 && p.deps.OnReady != nil {
 		p.deps.OnReady(ctx, committed)

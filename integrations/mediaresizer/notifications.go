@@ -1,0 +1,491 @@
+package mediaresizer
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/assurrussa/gouploads/host"
+	"github.com/assurrussa/outbox/outbox"
+	"go.laravel.com/db"
+	"go.laravel.com/schema"
+)
+
+const (
+	stateColumn        = "state"
+	remoteIDColumn     = "remote_id"
+	stateQueued        = "queued"
+	stateRunning       = "running"
+	stateNotified      = "notified"
+	stateCommitting    = "committing"
+	stateReady         = "ready"
+	processorDone      = "done"
+	processorCancelled = "cancelled"
+	expiryColumn       = "expires_at"
+
+	operationTable        = "gouploads_media_operations"
+	notificationAdmission = "mediaresizer.admit.notified"
+	reconcileJob          = "mediaresizer.reconcile"
+)
+
+// NotificationConfig configures the host endpoints mounted for a single profile.
+// BaseURL includes the route prefix. SourceKey and WebhookSecret are independent server secrets.
+type NotificationConfig struct {
+	// PreviousSourceKeys keeps already submitted URLs usable during Laravel APP_KEY rotation.
+	PreviousSourceKeys                []string
+	BaseURL, SourceKey, WebhookSecret string
+	ReconcileEvery, IdleTimeout       time.Duration
+}
+
+type notifyingClient interface {
+	SubmitWithWebhook(ctx context.Context, kind, identity, source, callback string, preset Preset) (outbox.JobID, error)
+}
+
+type notificationRuntime struct {
+	NotificationConfig
+	writer *db.DB
+	worker Worker
+	client notifyingClient
+}
+
+// EnableNotifications selects durable callback admission for new uploads.
+// Call it before Register. Previously queued jobs retain their original handlers.
+func (p *Pipeline) EnableNotifications(cfg NotificationConfig, writer *db.DB, worker Worker) error {
+	u, err := url.Parse(cfg.BaseURL)
+	client, ok := p.deps.Client.(notifyingClient)
+	if err != nil || !trustedProcessor(u) || cfg.SourceKey == "" || cfg.WebhookSecret == "" ||
+		writer == nil || worker == nil || !ok {
+		return errors.New("incomplete media notification configuration")
+	}
+	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = time.Hour
+	}
+	if cfg.ReconcileEvery <= 0 {
+		cfg.ReconcileEvery = min(5*time.Minute, cfg.IdleTimeout/3, p.config.Window/3)
+	}
+	if cfg.ReconcileEvery <= 0 || cfg.ReconcileEvery >= min(cfg.IdleTimeout, p.config.Window) {
+		return errors.New("reconciliation must run before the queue or idle window expires")
+	}
+	p.notifications = &notificationRuntime{cfg, writer, worker, client}
+	return nil
+}
+
+// NotificationMigration is registered with the host's normal Laravel migrations.
+func NotificationMigration() db.Migration {
+	return db.Migration{Name: "2026_12_11_150000_gouploads_media_operations", Run: func(ctx context.Context) error {
+		return schema.Create(ctx, operationTable, func(t *schema.Blueprint) {
+			t.Char("source_identity").Length(70).Primary()
+			t.Char("attempt_id").Length(36).Unique()
+			t.BigInteger("file_id").Index()
+			t.String("profile_version")
+			t.Char("signer_id").Length(64)
+			t.Text("source_base")
+			t.Text("source_key")
+			t.String(remoteIDColumn)
+			t.String(stateColumn)
+			t.BigInteger(expiryColumn)
+		})
+	}}
+}
+
+type mediaOperation struct {
+	SourceIdentity string `db:"source_identity"`
+	AttemptID      string `db:"attempt_id"`
+	FileID         int64  `db:"file_id"`
+	ProfileVersion string `db:"profile_version"`
+	SignerID       string `db:"signer_id"`
+	SourceBase     string `db:"source_base"`
+	SourceKey      string `db:"source_key"`
+	RemoteID       string `db:"remote_id"`
+	State          string `db:"state"`
+	ExpiresAt      int64  `db:"expires_at"`
+}
+
+func (n *notificationRuntime) operations(ctx context.Context) *db.Query {
+	return db.Table(operationTable).On(n.writer.Within(ctx).Writer())
+}
+
+func (n *notificationRuntime) attempt(ctx context.Context, attempt string) *db.Query {
+	return n.operations(ctx).WhereEq("attempt_id", attempt)
+}
+
+func (o mediaOperation) remoteKey() string { return o.SourceIdentity + "-" + o.AttemptID }
+
+// A duplicate retry request must produce the same Outbox key and payload.
+// The previous attempt has a unique random UUID. Derive its single successor
+// as a name-based, application-defined UUID (RFC 9562 version 8).
+func (o mediaOperation) nextAttempt() string {
+	sum := sha256.Sum256([]byte("media-retry\x00" + o.AttemptID))
+	id := outbox.JobID(sum[:16])
+	id[6] = id[6]&0x0f | 0x80
+	id[8] = id[8]&0x3f | 0x80
+	return id.String()
+}
+
+func (p *Pipeline) admitNotification(ctx context.Context, file host.File, finalized time.Time) error {
+	n := p.notifications
+	_, key, err := p.original(ctx, file)
+	if err != nil || key == "" || p.readyDerivativeForKey(file, key) != "" {
+		return err
+	}
+	identity := p.identity(file.ID, key)
+	query := n.operations(ctx).WhereEq("source_identity", identity)
+	o, err := query.First[mediaOperation](ctx)
+	if db.IsNotFound(err) {
+		_, err = n.operations(ctx).InsertOrIgnore(ctx, db.Values{
+			"source_identity": identity, "attempt_id": outbox.NewJobID().String(), "file_id": file.ID,
+			"profile_version": p.version, "signer_id": signerID(n.SourceKey), "source_key": key,
+			"source_base": n.BaseURL, remoteIDColumn: "", stateColumn: stateQueued,
+			expiryColumn: finalized.Add(p.config.Window).UnixMilli(),
+		})
+		if err != nil {
+			return err
+		}
+		o, err = query.First[mediaOperation](ctx)
+	}
+	if err != nil {
+		return err
+	}
+	return p.submitOperation(ctx, o)
+}
+
+func (p *Pipeline) submitOperation(ctx context.Context, o mediaOperation) error {
+	n := p.notifications
+	if o.State == stateReady || o.State == JobFailed {
+		return nil
+	}
+	if o.RemoteID != "" {
+		return n.enqueue(ctx, o, "watch", time.Now().Add(n.ReconcileEvery))
+	}
+	if time.Now().UnixMilli() >= o.ExpiresAt {
+		return n.expire(ctx, o)
+	}
+	if err := n.enqueue(ctx, o, "watch", time.Now().Add(n.ReconcileEvery)); err != nil {
+		return err
+	}
+	proof, ok := n.proof(o)
+	if !ok {
+		return errors.New("media original signing key not available")
+	}
+	source := o.SourceBase + "/source/" + o.AttemptID + "/" + proof
+	webhook := o.SourceBase + "/webhook/" + o.AttemptID
+	remote, err := n.client.SubmitWithWebhook(ctx, p.config.MediaType, o.remoteKey(), source, webhook, p.config.Preset)
+	if err != nil {
+		return outbox.DeferAt(err, time.Now().Add(n.ReconcileEvery))
+	}
+	if remote.IsZero() {
+		return errors.New("processor omitted job identity")
+	}
+	_, err = n.attempt(ctx, o.AttemptID).WhereEq(remoteIDColumn, "").WhereIn(stateColumn, []string{stateQueued, stateRunning}).
+		Update(ctx, db.Values{remoteIDColumn: remote.String()})
+	if err != nil {
+		return err
+	}
+	current, err := n.attempt(ctx, o.AttemptID).Select(remoteIDColumn).First[mediaOperation](ctx)
+	if db.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if current.RemoteID != remote.String() {
+		return errors.New("processor changed the admitted job identity")
+	}
+	return nil
+}
+
+func signerID(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
+}
+
+func (n *notificationRuntime) proof(o mediaOperation) (string, bool) {
+	if signerID(n.SourceKey) == o.SignerID {
+		return sourceProof(n.SourceKey, o), true
+	}
+	for _, key := range n.PreviousSourceKeys {
+		if key != "" && signerID(key) == o.SignerID {
+			return sourceProof(key, o), true
+		}
+	}
+	return "", false
+}
+
+func sourceProof(secret string, o mediaOperation) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte("media-original\x00" + o.AttemptID + "\x00" + o.SourceIdentity))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+type reconcilePayload struct {
+	FileID   int64  `json:"fileId"`
+	Version  string `json:"version"`
+	Attempt  string `json:"attempt"`
+	Previous string `json:"previous,omitempty"`
+	Source   string `json:"source,omitempty"`
+}
+
+func (n *notificationRuntime) enqueue(ctx context.Context, o mediaOperation, cause string, at time.Time) error {
+	data, err := json.Marshal(reconcilePayload{FileID: o.FileID, Version: o.ProfileVersion, Attempt: o.AttemptID})
+	if err != nil {
+		return err
+	}
+	_, err = n.worker.PutVersionedUnique(ctx, reconcileJob+":"+cause+":"+o.AttemptID, reconcileJob,
+		outbox.DefaultSchemaVersion, string(data), at)
+	return err
+}
+
+func (n *notificationRuntime) expire(ctx context.Context, o mediaOperation) error {
+	updated, err := n.attempt(ctx, o.AttemptID).WhereEq(stateColumn, o.State).
+		WhereEq(expiryColumn, o.ExpiresAt).Update(ctx, db.Values{stateColumn: JobFailed})
+	if err != nil || updated != 0 {
+		return err
+	}
+	// A source read or another observer may have renewed a stale snapshot.
+	active, err := n.attempt(ctx, o.AttemptID).
+		WhereIn(stateColumn, []string{stateQueued, stateRunning, stateNotified, stateCommitting}).
+		Exists(ctx)
+	if err != nil || !active {
+		return err
+	}
+	return outbox.DeferAt(errors.New("media operation changed during expiry"), time.Now().Add(n.ReconcileEvery))
+}
+
+type notificationReconcile struct {
+	outbox.DefaultJob
+	profiles map[string]*Pipeline
+}
+
+func (*notificationReconcile) Name() string                    { return reconcileJob }
+func (*notificationReconcile) ExecutionTimeout() time.Duration { return 2 * time.Minute }
+
+func (r *notificationReconcile) Handle(ctx context.Context, raw string) error {
+	var payload reconcilePayload
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return err
+	}
+	p := r.profiles[payload.Version]
+	if p == nil || p.notifications == nil {
+		return errors.New("notification profile unavailable")
+	}
+	if payload.FileID <= 0 {
+		return outbox.Permanent(errors.New("invalid notification file"))
+	}
+	if id, err := outbox.ParseJobID(payload.Attempt); err != nil || id.IsZero() {
+		return outbox.Permanent(errors.New("invalid notification attempt"))
+	}
+	err := p.reconcile(ctx, payload)
+	if err == nil || ctx.Err() != nil || outbox.IsPermanent(err) {
+		return err
+	}
+	if _, deferred := outbox.DeferTime(err); deferred {
+		return err
+	}
+	// Keep the persisted watcher through an unavailable database or storage
+	// service. The operation deadline is evaluated when its row is readable.
+	return outbox.DeferAt(err, time.Now().Add(p.notifications.ReconcileEvery))
+}
+
+func (p *Pipeline) reconcile(ctx context.Context, payload reconcilePayload) error {
+	n := p.notifications
+	if payload.Previous != "" {
+		_, err := n.operations(ctx).WhereEq("file_id", payload.FileID).WhereEq("profile_version", p.version).
+			WhereEq("source_identity", payload.Source).WhereEq("attempt_id", payload.Previous).
+			WhereEq(stateColumn, JobFailed).Update(ctx, db.Values{
+			"attempt_id": payload.Attempt, remoteIDColumn: "", stateColumn: stateQueued,
+			"signer_id": signerID(n.SourceKey), "source_base": n.BaseURL, expiryColumn: time.Now().Add(p.config.Window).UnixMilli(),
+		})
+		if err != nil {
+			return err
+		}
+	}
+	o, err := n.attempt(ctx, payload.Attempt).First[mediaOperation](ctx)
+	if db.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if o.FileID != payload.FileID || o.ProfileVersion != p.version {
+		return outbox.Permanent(errors.New("notification ticket mismatch"))
+	}
+	if o.State == stateReady || o.State == JobFailed {
+		return nil
+	}
+	file, err := p.deps.Files.GetByID(ctx, o.FileID)
+	if err != nil {
+		return err
+	}
+	_, source, err := p.original(ctx, file)
+	if err != nil {
+		return err
+	}
+	if source == "" || source != o.SourceKey || o.SourceIdentity != p.identity(o.FileID, source) {
+		_, err = n.attempt(ctx, o.AttemptID).WhereEq(stateColumn, o.State).Update(ctx, db.Values{stateColumn: JobFailed})
+		return err
+	}
+	if p.readyDerivativeForKey(file, source) != "" {
+		_, err = n.attempt(ctx, o.AttemptID).WhereEq(stateColumn, o.State).Update(ctx, db.Values{stateColumn: stateReady})
+		return err
+	}
+	if o.RemoteID == "" {
+		if err := p.submitOperation(ctx, o); err != nil || payload.Previous != "" {
+			return err
+		}
+		// This may be the watcher itself recovering a lost admission. Retain
+		// its reservation even if enqueuing the same key only found this job.
+		return outbox.DeferAt(errors.New("media admission recovered"), time.Now().Add(n.ReconcileEvery))
+	}
+	return p.reconcileRemote(ctx, o)
+}
+
+func (p *Pipeline) reconcileRemote(ctx context.Context, o mediaOperation) error {
+	n := p.notifications
+	if time.Now().UnixMilli() >= o.ExpiresAt {
+		return n.expire(ctx, o)
+	}
+	id, err := outbox.ParseJobID(o.RemoteID)
+	if err != nil {
+		return err
+	}
+	job, err := p.deps.Client.Poll(ctx, p.config.MediaType, id)
+	if time.Now().UnixMilli() >= o.ExpiresAt {
+		return n.expire(ctx, o)
+	}
+	if err != nil {
+		return outbox.DeferAt(err, time.Now().Add(n.ReconcileEvery))
+	}
+	if job.ID != id || job.IdempotencyKey != o.remoteKey() {
+		return outbox.DeferAt(errors.New("unexpected remote media job"), time.Now().Add(n.ReconcileEvery))
+	}
+	switch job.Status {
+	case stateQueued:
+		if time.Now().UnixMilli() >= o.ExpiresAt {
+			return n.expire(ctx, o)
+		}
+	case stateRunning, "processing":
+		now := time.Now()
+		_, err = n.attempt(ctx, o.AttemptID).WhereIn(stateColumn, []string{stateQueued, stateRunning}).
+			WhereGt(expiryColumn, now.UnixMilli()).
+			Update(ctx, db.Values{stateColumn: stateRunning, expiryColumn: now.Add(n.IdleTimeout).UnixMilli()})
+	case processorDone:
+		return p.finishOperation(ctx, o, job)
+	case JobFailed, processorCancelled:
+		_, err = n.attempt(ctx, o.AttemptID).WhereIn(stateColumn, []string{stateQueued, stateRunning, stateNotified}).
+			Update(ctx, db.Values{stateColumn: JobFailed})
+		return err
+	default:
+		return outbox.DeferAt(errors.New("unknown processor status"), time.Now().Add(n.ReconcileEvery))
+	}
+	if err != nil {
+		return err
+	}
+	return outbox.DeferAt(errors.New("waiting for media callback"), time.Now().Add(n.ReconcileEvery))
+}
+
+// RetryNotification schedules another attempt for an already-authorized, saved
+// original. Each retry is fenced by the failed attempt and runs on the host worker.
+func (p *Pipeline) RetryNotification(ctx context.Context, file host.File, original string) error {
+	n := p.notifications
+	if n == nil {
+		return errors.New("media notification retries are disabled")
+	}
+	_, key, err := p.original(ctx, file)
+	if err != nil {
+		return err
+	}
+	if key == "" || key != original {
+		return errors.New("invalid media retry target")
+	}
+	o, err := n.operations(ctx).WhereEq("source_identity", p.identity(file.ID, key)).First[mediaOperation](ctx)
+	if err != nil {
+		return err
+	}
+	if o.State != JobFailed {
+		return nil
+	}
+	payload := reconcilePayload{
+		FileID: o.FileID, Version: p.version,
+		Attempt: o.nextAttempt(), Previous: o.AttemptID, Source: o.SourceIdentity,
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	_, err = n.worker.PutVersionedUnique(ctx, reconcileJob+":retry:"+o.AttemptID, reconcileJob,
+		outbox.DefaultSchemaVersion, string(data), time.Now())
+	return err
+}
+
+func (p *Pipeline) finishOperation(ctx context.Context, o mediaOperation, job Job) error {
+	n := p.notifications
+	if o.State != stateCommitting {
+		o.ExpiresAt = time.Now().Add(n.IdleTimeout).UnixMilli()
+		rows, err := n.attempt(ctx, o.AttemptID).WhereIn(stateColumn, []string{stateQueued, stateRunning, stateNotified}).
+			Update(ctx, db.Values{stateColumn: stateCommitting, expiryColumn: o.ExpiresAt})
+		if err != nil || rows == 0 {
+			return err
+		}
+		o.State = stateCommitting
+	} else if time.Now().UnixMilli() >= o.ExpiresAt {
+		return n.expire(ctx, o)
+	}
+	for _, a := range job.Artifacts {
+		if a.Preset != p.config.Preset.Name || a.URL == "" {
+			continue
+		}
+		t := ticket{
+			attempt: o.AttemptID, FileID: o.FileID, Job: job.ID, IdempotencyKey: o.SourceIdentity, MediaType: p.config.MediaType,
+			Profile: a.Preset, SourceKey: o.SourceKey, OutputFormat: p.config.Preset.Format,
+		}
+		return p.publishNotification(ctx, t, a)
+	}
+	_, err := n.attempt(ctx, o.AttemptID).WhereEq(stateColumn, stateCommitting).Update(ctx, db.Values{stateColumn: JobFailed})
+	return err
+}
+
+func (p *Pipeline) publishNotification(ctx context.Context, t ticket, a Artifact) error {
+	n := p.notifications
+	if err := p.save(ctx, t, a); err != nil {
+		return outbox.DeferAt(err, time.Now().Add(n.ReconcileEvery))
+	}
+	// A file can disappear or change while its derivative downloads. save
+	// skips that write. Keep the watcher until a terminal state is durable.
+	pending, err := n.attempt(ctx, t.attempt).WhereEq(stateColumn, stateCommitting).Exists(ctx)
+	if pending && err == nil {
+		err = errors.New("media artifact still pending")
+	}
+	return outbox.DeferAt(err, time.Now().Add(n.ReconcileEvery))
+}
+
+// Keep the attempt lock through the host file transaction. An expired worker
+// may finish downloading, but cannot reserve or publish after another retry.
+func (p *Pipeline) lockCommit(ctx context.Context, t ticket) (bool, error) {
+	if t.attempt == "" {
+		return true, nil
+	}
+	if !p.notifications.writer.Within(ctx).InTransaction() {
+		return false, errors.New("media operation and file must share a Laravel writer transaction")
+	}
+	o, err := p.notifications.attempt(ctx, t.attempt).Select(stateColumn, expiryColumn).LockForUpdate().First[mediaOperation](ctx)
+	if db.IsNotFound(err) {
+		return false, nil
+	}
+	return o.State == stateCommitting && o.ExpiresAt > time.Now().UnixMilli(), err
+}
+
+func (p *Pipeline) completeCommit(ctx context.Context, t ticket) error {
+	if t.attempt == "" {
+		return nil
+	}
+	_, err := p.notifications.attempt(ctx, t.attempt).WhereEq(stateColumn, stateCommitting).
+		Update(ctx, db.Values{stateColumn: stateReady})
+	return err
+}

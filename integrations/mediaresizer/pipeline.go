@@ -104,10 +104,11 @@ type Dependencies struct {
 }
 
 type Pipeline struct {
-	config  Config
-	deps    Dependencies
-	version string
-	spec    []byte
+	notifications *notificationRuntime
+	config        Config
+	deps          Dependencies
+	version       string
+	spec          []byte
 }
 
 // New does not touch remote services, storage, or queues. A host that does not
@@ -160,8 +161,12 @@ func (p *Pipeline) ProfileVersion() string { return p.version }
 // AfterJob must only be used after host policy authorizes the selected
 // upload field and explicitly enables this processing profile.
 func (p *Pipeline) AfterJob(actor host.UserID) host.FileEventAfterJob {
+	name := finalizedAdmissionJob
+	if p.notifications != nil {
+		name = notificationAdmission
+	}
 	return host.FileEventAfterJob{
-		JobName: finalizedAdmissionJob, UserID: actor, Meta: map[string]any{"profileVersion": p.version},
+		JobName: name, UserID: actor, Meta: map[string]any{"profileVersion": p.version},
 	}
 }
 
@@ -196,11 +201,19 @@ func RegisterProfiles(worker Worker, profiles ...*Pipeline) error {
 		strategies[strategy] = true
 		byVersion[profile.version] = profile
 	}
-	return worker.RegisterJobs(
+	jobs := []outbox.Job{
 		&admission{profiles: byVersion, worker: worker},
 		&admission{profiles: byVersion, worker: worker, useFinalizedAt: true},
 		&poll{profiles: byVersion},
-	)
+	}
+	for _, p := range profiles {
+		if p.notifications != nil {
+			jobs = append(jobs, &admission{profiles: byVersion, worker: worker, useFinalizedAt: true, notified: true},
+				&notificationReconcile{profiles: byVersion})
+			break
+		}
+	}
+	return worker.RegisterJobs(jobs...)
 }
 
 // original accepts only the current finalized original on a host-approved

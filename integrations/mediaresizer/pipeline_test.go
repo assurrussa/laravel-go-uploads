@@ -32,8 +32,9 @@ var artifactBytes = []byte{
 }
 
 type memoryFiles struct {
-	file host.File
-	inTx bool
+	file        host.File
+	inTx        bool
+	transaction func(context.Context, func(context.Context) error) error
 }
 
 func (f *memoryFiles) GetByID(context.Context, int64) (host.File, error) {
@@ -58,6 +59,9 @@ func (f *memoryFiles) Update(_ context.Context, _ int64, file host.File) error {
 func (f *memoryFiles) RunInTx(ctx context.Context, run func(context.Context) error) error {
 	f.inTx = true
 	defer func() { f.inTx = false }()
+	if f.transaction != nil {
+		return f.transaction(ctx, run)
+	}
 	return run(ctx)
 }
 

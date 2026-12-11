@@ -80,6 +80,14 @@ second worker or passing a bare `context.Background()`:
 return existingOutboxWorker.Run(app.Context(workerContext))
 ```
 
+## Durable completion callbacks
+
+Hosts enabling callback delivery register `NotificationMigration()` with their normal Laravel migrations. Before registering the existing worker, call `pipeline.EnableNotifications` with its Laravel writer, that worker and a `NotificationConfig`. Set a stable external base URL, the Laravel signing key (including available previous keys during rotation), and the processor's webhook secret. Mount `pipeline.ServeSource` at GET/HEAD `{base}/source/{attempt}/{proof}` and `pipeline.ServeWebhook` at POST `{base}/webhook/{attempt}`. Raw request bytes are required for HMAC verification. Apply `MaxWebhookBytes` to the webhook route and permit streaming responses on the source route.
+
+New admissions store an operation and its remote idempotency key before submitting. Keep durable admission enabled on every processor. A verified callback enqueues a worker reconciliation. The worker checks the remote job identity and obtains its current artifact. A slower scheduled reconciliation recovers missed callbacks. The queue window applies before processing and the idle window renews on active source reads or observed processing. On a failed operation the host may call `RetryNotification` after authorizing the saved original. The new attempt invalidates the old source and callback. Existing admissions and poll tickets continue to use their published contracts.
+
+The processor must generate signed artifact links with the same origin as its configured jobs API. A callback delivery can succeed while the application correctly refuses a mismatched artifact origin. If artifact delivery remains unavailable throughout the persistence window, a later authorized retry can request a fresh job.
+
 ## Verify admission retries
 
 With a disposable Media Resizer configured as above and listening on loopback,

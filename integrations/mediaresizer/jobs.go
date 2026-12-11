@@ -13,6 +13,8 @@ import (
 // ticket retains the published preview's JSON field names. No temporary URL,
 // credential, or worker identity is written to Outbox.
 type ticket struct {
+	// attempt fences a callback-based derivative commit. Legacy tickets leave it empty.
+	attempt        string
 	FileID         int64        `json:"fileId"`
 	Job            outbox.JobID `json:"jobId"`
 	IdempotencyKey string       `json:"idempotencyKey"`
@@ -29,9 +31,13 @@ type admission struct {
 	profiles       map[string]*Pipeline
 	worker         Worker
 	useFinalizedAt bool
+	notified       bool
 }
 
 func (a *admission) Name() string {
+	if a.notified {
+		return notificationAdmission
+	}
 	if a.useFinalizedAt {
 		return finalizedAdmissionJob
 	}
@@ -61,6 +67,12 @@ func (a *admission) Handle(ctx context.Context, payload string) error {
 			return outbox.Permanent(errors.New("missing or invalid original finalization time"))
 		}
 		anchor = event.FinalizedAt.UTC()
+	}
+	if a.notified {
+		if profile.notifications == nil {
+			return errors.New("media notifications are no longer configured")
+		}
+		return profile.admitNotification(ctx, file, anchor)
 	}
 	return a.submit(ctx, profile, file, anchor)
 }
@@ -160,16 +172,16 @@ func (p *poll) Handle(ctx context.Context, payload string) error {
 		return errors.New("media processing response identity mismatch")
 	}
 	switch job.Status {
-	case "done":
+	case processorDone:
 		for _, artifact := range job.Artifacts {
 			if artifact.Preset == t.Profile && artifact.URL != "" {
 				return profile.save(ctx, t, artifact)
 			}
 		}
 		return noArtifact()
-	case "failed", "cancelled":
+	case JobFailed, processorCancelled:
 		return noArtifact()
-	case "queued", "processing", "running":
+	case stateQueued, "processing", stateRunning:
 		next := now.Add(2 * time.Second)
 		if t.Deadline.Before(next) {
 			next = t.Deadline
