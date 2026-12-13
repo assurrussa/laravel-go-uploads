@@ -628,8 +628,12 @@ func (p *Pipeline) retryTokenNotification(ctx context.Context, failed mediaOpera
 func (p *Pipeline) finishOperation(ctx context.Context, o mediaOperation, job Job) error {
 	n := p.notifications
 	if o.State != stateCommitting {
-		if started, err := p.beginCommit(ctx, o); err != nil || !started {
+		started, err := p.beginCommit(ctx, o)
+		if err != nil {
 			return err
+		}
+		if !started {
+			return n.recoverCommitMiss(ctx, o.AttemptID)
 		}
 	} else if time.Now().UnixMilli() >= o.ExpiresAt {
 		return n.expire(ctx, o)
@@ -658,6 +662,25 @@ func (p *Pipeline) finishOperation(ctx context.Context, o mediaOperation, job Jo
 		}
 	}
 	return p.waitForPublication(ctx, o)
+}
+
+// A lost commit transition is not proof of a terminal operation. The
+// authoritative deadline may have elapsed since the worker read its snapshot,
+// or another worker may have moved the same attempt into committing.
+func (n *notificationRuntime) recoverCommitMiss(ctx context.Context, attempt string) error {
+	current, err := n.attempt(ctx, attempt).
+		WhereIn(stateColumn, []string{stateQueued, stateRunning, stateNotified, stateCommitting}).
+		Select("attempt_id", stateColumn, expiryColumn).First[mediaOperation](ctx)
+	if db.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if time.Now().UnixMilli() >= current.ExpiresAt {
+		return n.expire(ctx, current)
+	}
+	return outbox.DeferAt(errors.New("media operation changed before commit"), time.Now().Add(n.ReconcileEvery))
 }
 
 func (p *Pipeline) beginCommit(ctx context.Context, o mediaOperation) (bool, error) {

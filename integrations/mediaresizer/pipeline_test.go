@@ -91,7 +91,7 @@ type fixtureClient struct {
 	id                   outbox.JobID
 	identity, source     string
 	submitted, downloads int
-	onDownload           func()
+	onDownload, onPoll   func()
 	status               string
 }
 
@@ -110,6 +110,9 @@ func (c *fixtureClient) Submit(
 }
 
 func (c *fixtureClient) Poll(context.Context, string, outbox.JobID) (resizer.Job, error) {
+	if c.onPoll != nil {
+		c.onPoll()
+	}
 	return resizer.Job{
 		ID: c.id, IdempotencyKey: c.identity, Status: c.status,
 		Artifacts: []resizer.Artifact{

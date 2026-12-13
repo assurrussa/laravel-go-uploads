@@ -401,3 +401,31 @@ func TestExpiredSourceStaysRevokedAfterPoll(t *testing.T) {
 		}
 	})
 }
+
+func TestCommitTransitionRetainsExpiredWatcher(t *testing.T) {
+	notificationEngines(t, func(t *testing.T, writer *db.DB) {
+		ctx, f, worker, _ := notificationFixture(t, writer)
+		if err := f.admit(ctx, f.actor); err != nil {
+			t.Fatal(err)
+		}
+		attempt := path.Base(path.Dir(f.client.source))
+		watch := worker.enqueued["mediaresizer.reconcile:watch:"+attempt]
+		job := worker.jobs["mediaresizer.reconcile"]
+		// Update authoritative expiry after reconcile has read its snapshot.
+		// The commit CAS must miss and resolve expiry, not acknowledge a queued row.
+		f.client.onPoll = func() {
+			_, err := db.Table("gouploads_media_operations").WhereEq("attempt_id", attempt).
+				Update(ctx, db.Values{"expires_at": int64(0)})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := job.Handle(ctx, watch); err != nil {
+			t.Fatal(err)
+		}
+		state, err := f.pipeline.NotificationState(ctx, f.files.file, originalKey)
+		if err != nil || state != resizer.JobFailed || f.client.downloads != 0 {
+			t.Fatalf("missed commit left incorrect state: %q, downloads=%d, err=%v", state, f.client.downloads, err)
+		}
+	})
+}
