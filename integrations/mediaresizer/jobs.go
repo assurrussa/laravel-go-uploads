@@ -54,13 +54,14 @@ func (p *Pipeline) Enqueue(ctx context.Context, fileID int64) error {
 	}
 	event := host.NewAfterProcessPayload(actor, host.UserTypeAdmin, fileID, notificationAdmission,
 		map[string]any{"profileVersion": p.version})
-	finalized := file.CreatedAt.UTC()
-	event.FinalizedAt = &finalized
+	// Explicit enqueue starts a new processing window for an already committed file.
+	queuedAt := time.Now().UTC()
+	event.FinalizedAt = &queuedAt
 	payload, err := host.MarshalAfterProcessPayload(event)
 	if err != nil {
 		return err
 	}
-	_, err = p.deps.TransactionJobs.Put(ctx, notificationAdmission, payload, finalized)
+	_, err = p.deps.TransactionJobs.Put(ctx, notificationAdmission, payload, queuedAt)
 	return err
 }
 
