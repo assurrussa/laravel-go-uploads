@@ -172,21 +172,34 @@ func testTokenPipeline(t *testing.T, writer *db.DB) {
 	if err := pipeline.Enqueue(ctx, f.files.file.ID); err == nil {
 		t.Fatal("durable admission outside the writer transaction was accepted")
 	}
+	// The upload predates the processing window, but this is its first explicit enqueue.
+	before := time.Now().UTC()
+	f.files.file.CreatedAt = before.Add(-2 * time.Hour)
 	if err := f.files.RunInTx(ctx, func(ctx context.Context) error { return pipeline.Enqueue(ctx, f.files.file.ID) }); err != nil {
 		t.Fatal(err)
 	}
+	after := time.Now().UTC()
 	var admission string
+	var due time.Time
 	for key, payload := range worker.enqueued {
 		if strings.HasPrefix(key, "mediaresizer.admit.notified:") {
 			admission = payload
+			due = worker.dueAt[key]
 		}
 	}
 	if admission == "" {
 		t.Fatal("admission was not enqueued")
 	}
-	if err := worker.jobs["mediaresizer.admit.notified"].Handle(ctx, admission); err == nil {
-		t.Fatal("fixture did not lose the initial response")
+	admit := worker.jobs["mediaresizer.admit.notified"]
+	if _, deferred := outbox.DeferTime(admit.Handle(ctx, admission)); !deferred || wire.submitted != 1 {
+		t.Fatal("new admission for an old file did not reach the processor")
 	}
+	event, err := host.UnmarshalAfterProcessPayload(admission)
+	if err != nil || event.FinalizedAt == nil || event.FinalizedAt.Before(before) ||
+		event.FinalizedAt.After(after) || !event.FinalizedAt.Equal(due) {
+		t.Fatalf("admission payload and delivery must share the enqueue time: %v", err)
+	}
+	expiresAt := due.Add(time.Hour).UnixMilli()
 	oldAttempt := path.Base(strings.SplitN(wire.callback, "?", 2)[0])
 	firstCallback := wire.callback
 	firstSource := wire.source
@@ -209,16 +222,28 @@ func testTokenPipeline(t *testing.T, writer *db.DB) {
 		t.Fatalf("callback on an admitted operation did not wake it: %d", result)
 	}
 	remote, err := db.Table("gouploads_media_operations").WhereEq("attempt_id", oldAttempt).First[struct {
-		RemoteID string `db:"remote_id"`
+		RemoteID  string `db:"remote_id"`
+		ExpiresAt int64  `db:"expires_at"`
 	}](ctx)
-	if err != nil || remote.RemoteID != "" {
-		t.Fatalf("the unverified callback supplied a remote ID: %v", err)
+	if err != nil || remote.RemoteID != "" || remote.ExpiresAt != expiresAt {
+		t.Fatalf("unexpected attempt before replay: %+v, %v", remote, err)
 	}
 	watch := worker.jobs["mediaresizer.reconcile"]
 	firstWatch := worker.enqueued["mediaresizer.reconcile:watch:"+oldAttempt]
 	if _, deferred := outbox.DeferTime(watch.Handle(ctx, firstWatch)); !deferred ||
 		wire.submitted != 2 || wire.callback != firstCallback || wire.source != firstSource {
 		t.Fatal("watch did not replay the exact durable admission")
+	}
+	if err := admit.Handle(ctx, admission); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := db.Table("gouploads_media_operations").WhereEq("attempt_id", oldAttempt).First[struct {
+		RemoteID  string `db:"remote_id"`
+		ExpiresAt int64  `db:"expires_at"`
+	}](ctx)
+	if err != nil || replay.RemoteID != wire.admissions[oldAttempt].String() ||
+		replay.ExpiresAt != expiresAt || wire.submitted != 2 {
+		t.Fatalf("admission replay changed the attempt, remote identity or deadline: %+v, %v", replay, err)
 	}
 	get := func(target string) *httptest.ResponseRecorder {
 		t.Helper()
