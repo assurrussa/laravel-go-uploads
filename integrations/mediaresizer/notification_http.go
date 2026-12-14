@@ -19,39 +19,80 @@ import (
 const MaxWebhookBytes = 256 << 10
 
 // ServeSource streams only the active attempt's original. Mount as GET/HEAD
-// with path parameters "attempt" and "proof". Laravel storage.File is seekable
-// on Local and S3, allowing net/http to honor byte ranges without buffering.
+// with path parameter "attempt". Legacy profiles also use "proof" in the path.
 func (p *Pipeline) ServeSource(w http.ResponseWriter, r *http.Request) {
+	ServeNotificationSource([]*Pipeline{p}, w, r)
+}
+
+// ServeNotificationSource selects a profile using the operation's stored version.
+func ServeNotificationSource(profiles []*Pipeline, w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	n := p.notifications
-	if n == nil {
-		http.NotFound(w, r)
-		return
-	}
 	attempt := r.PathValue("attempt")
-	signature, err := hex.DecodeString(r.PathValue("proof"))
-	if _, parseErr := outbox.ParseJobID(attempt); parseErr != nil || err != nil || len(signature) != sha256.Size {
+	if id, err := outbox.ParseJobID(attempt); err != nil || id.IsZero() {
 		http.NotFound(w, r)
 		return
 	}
-	ctx := r.Context()
-	o, err := n.attempt(ctx, attempt).First[mediaOperation](ctx)
-	if db.IsNotFound(err) {
-		http.NotFound(w, r)
-		return
-	}
+	p, o, err := notificationOperation(r.Context(), profiles, attempt)
 	if err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	if p == nil {
+		http.NotFound(w, r)
+		return
+	}
+	p.serveSource(w, r, o)
+}
+
+func notificationOperation(ctx context.Context, profiles []*Pipeline, attempt string) (*Pipeline, mediaOperation, error) {
+	for _, p := range profiles {
+		if p == nil || p.notifications == nil {
+			continue
+		}
+		operation, err := p.notifications.attempt(ctx, attempt).First[mediaOperation](ctx)
+		if db.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, mediaOperation{}, err
+		}
+		for _, candidate := range profiles {
+			if candidate == nil || candidate.notifications == nil || candidate.version != operation.ProfileVersion ||
+				candidate.notifications.writer != p.notifications.writer {
+				continue
+			}
+			if candidate.tokenProfile() {
+				operation, err = candidate.readOperation(ctx, candidate.notifications.attempt(ctx, attempt))
+				if db.IsNotFound(err) {
+					return nil, mediaOperation{}, nil
+				}
+			}
+			return candidate, operation, err
+		}
+	}
+	return nil, mediaOperation{}, nil
+}
+
+func (p *Pipeline) serveSource(w http.ResponseWriter, r *http.Request, o mediaOperation) {
+	n := p.notifications
+	signed := r.PathValue("proof")
+	if p.tokenProfile() {
+		signed = r.URL.Query().Get("proof")
+	}
+	signature, err := hex.DecodeString(signed)
+	if err != nil || len(signature) != sha256.Size {
+		http.NotFound(w, r)
+		return
+	}
+	ctx := r.Context()
 	proof, valid := n.proof(o)
 	expected, _ := hex.DecodeString(proof)
 	now := time.Now()
-	if !valid || !hmac.Equal(expected, signature) || o.ProfileVersion != p.version ||
+	if !valid || !hmac.Equal(expected, signature) || (p.tokenProfile() && o.CredentialID != n.credentialID) ||
 		(o.State != stateQueued && o.State != stateRunning) ||
 		now.UnixMilli() >= o.ExpiresAt {
 		http.NotFound(w, r)
@@ -86,7 +127,7 @@ func (p *Pipeline) ServeSource(w http.ResponseWriter, r *http.Request) {
 	// Record the first read even if the submit response has not reached the worker.
 	// Check state again so a concurrent terminal transition cannot renew the grant.
 	now = time.Now()
-	updated, err := n.attempt(ctx, attempt).WhereIn(stateColumn, []string{stateQueued, stateRunning}).
+	updated, err := n.attempt(ctx, o.AttemptID).WhereIn(stateColumn, []string{stateQueued, stateRunning}).
 		Where(expiryColumn, ">", now.UnixMilli()).
 		Update(ctx, db.Values{stateColumn: stateRunning, expiryColumn: now.Add(n.IdleTimeout).UnixMilli()})
 	if err != nil {
@@ -95,7 +136,8 @@ func (p *Pipeline) ServeSource(w http.ResponseWriter, r *http.Request) {
 	}
 	if updated == 0 {
 		// MySQL may report an unchanged row for simultaneous probe requests within one millisecond.
-		allowed, err := n.attempt(ctx, attempt).WhereEq(stateColumn, stateRunning).Where(expiryColumn, ">", now.UnixMilli()).Exists(ctx)
+		allowed, err := n.attempt(ctx, o.AttemptID).WhereEq(stateColumn, stateRunning).
+			Where(expiryColumn, ">", now.UnixMilli()).Exists(ctx)
 		if err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -109,18 +151,67 @@ func (p *Pipeline) ServeSource(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, "original", time.Time{}, content)
 }
 
-// ServeWebhook authenticates the processor's exact HTTP body and durably wakes
-// reconciliation. Artifact URLs and state from a callback never publish files.
+// ServeWebhook durably wakes reconciliation. Artifact URLs and state from a
+// token-profile callback are never accepted as authority.
 func (p *Pipeline) ServeWebhook(w http.ResponseWriter, r *http.Request) {
+	ServeNotificationWebhook([]*Pipeline{p}, w, r)
+}
+
+// ServeNotificationWebhook dispatches the callback to the persisted profile.
+func ServeNotificationWebhook(profiles []*Pipeline, w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	n := p.notifications
-	if n == nil {
-		http.NotFound(w, r)
+	if id, err := outbox.ParseJobID(r.PathValue("attempt")); err != nil || id.IsZero() {
+		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	p, o, err := notificationOperation(r.Context(), profiles, r.PathValue("attempt"))
+	if err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if p == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if p.tokenProfile() {
+		p.wakeTokenOperation(w, r, o)
+		return
+	}
+	p.serveSignedWebhook(w, r, o)
+}
+
+func (p *Pipeline) wakeTokenOperation(w http.ResponseWriter, r *http.Request, o mediaOperation) {
+	n := p.notifications
+	proof, ok := n.proofFor(o, "media-callback")
+	provided, err := hex.DecodeString(r.URL.Query().Get("proof"))
+	expected, _ := hex.DecodeString(proof)
+	if err != nil || !ok || !hmac.Equal(provided, expected) {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if o.CredentialID != n.credentialID || o.State == stateReady || o.State == JobFailed || time.Now().UnixMilli() >= o.ExpiresAt {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if _, err := io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, MaxWebhookBytes)); err != nil {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		return
+	}
+	// The callback never changes state or binds a remote ID. The existing
+	// watcher can recover an early callback and a lost POST response.
+	if err := n.enqueue(r.Context(), o, "webhook", time.Now()); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (p *Pipeline) serveSignedWebhook(w http.ResponseWriter, r *http.Request, o mediaOperation) {
+	n := p.notifications
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxWebhookBytes))
 	if err != nil {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
@@ -148,18 +239,9 @@ func (p *Pipeline) ServeWebhook(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	attempt := r.PathValue("attempt")
-	if _, err := outbox.ParseJobID(attempt); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	o, err := n.attempt(r.Context(), attempt).First[mediaOperation](r.Context())
+	attempt := o.AttemptID
 	switch {
-	case db.IsNotFound(err):
-		w.WriteHeader(http.StatusNoContent)
-	case err != nil:
-		w.WriteHeader(http.StatusServiceUnavailable)
-	case o.ProfileVersion != p.version || event.IdempotencyKey != o.remoteKey():
+	case event.IdempotencyKey != o.remoteKey():
 		w.WriteHeader(http.StatusConflict)
 	case o.State == stateReady || o.State == JobFailed || time.Now().UnixMilli() >= o.ExpiresAt:
 		w.WriteHeader(http.StatusNoContent)

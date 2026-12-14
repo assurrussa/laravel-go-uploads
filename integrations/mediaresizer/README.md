@@ -23,6 +23,37 @@ Applications that keep only originals do not import this module.
    disabling processing, `FindReadyDerivative` still finds a previously committed
    derivative on an authorized file. Use `JobState` with existing Outbox tables.
 
+## Token-only profiles
+
+For a new host integration use `Config.Presets` with unique names and one
+`Primary` variant. For example an image can have PNG `preview` and `display`
+variants with `Fit: "inside"`, and a video can have an MP4 `compressed` variant.
+Configure the Media Resizer jobs URL and API token. New profiles use Bearer
+authorization for submission and status reads. Derivative downloads use the
+processor's temporary artifact links without attaching the API token.
+
+Register `NotificationMigration()` and `NotificationCredentialMigration()`
+with Laravel. Call `EnableNotifications` with the existing Laravel signing key
+and available previous signing keys. Mount `ServeNotificationSource` on
+GET/HEAD `{base}/source/{attempt}` and `ServeNotificationWebhook` on
+POST `{base}/webhook/{attempt}`. The host-generated URLs include scoped proofs.
+A callback only schedules a status read. The worker accepts identity and
+artifacts from the API and independently polls when the callback is missed.
+
+The persisted attempt UUID is the remote idempotency key. Resizer needs its
+durable admission store enabled for authenticated requests. When rotating an
+API token, restart the host workers with the same new credential. Active jobs
+rotate to a new attempt, while committed files stay available. A late callback
+or download cannot publish against a retired attempt.
+
+The host may enqueue an already-authorized file through `Pipeline.Enqueue`
+inside its Laravel writer transaction. `ReadyVariants` reads the complete set
+from the host file metadata. `BeforeReady` can update a host record in the same
+transaction once every configured variant is verified. If the host removes an
+original, enqueue its cleanup there and delete it only after commit.
+
+## Legacy single-preset wiring
+
 The pipeline signs only the canonical final Laravel disk key and submits a
 stable idempotency key. The processor, not the local Outbox, must deduplicate
 repeated submissions. Before enabling this integration, configure every Media
@@ -50,7 +81,7 @@ derivative on the same disk without overwriting the original. Publication
 hooks receive metadata only after commit. The application owns permissions,
 field bindings, original/derivative download routes and status presentation.
 
-## Wiring at application startup
+### Wiring at application startup
 
 ```go
 client, err := mediaresizer.NewGoUploadsClient(endpoint, token)
@@ -82,7 +113,7 @@ second worker or passing a bare `context.Background()`:
 return existingOutboxWorker.Run(app.Context(workerContext))
 ```
 
-## Durable completion callbacks
+### Durable completion callbacks
 
 Hosts enabling callback delivery register `NotificationMigration()` with their normal Laravel migrations. Before registering the existing worker, call `pipeline.EnableNotifications` with its Laravel writer, that worker and a `NotificationConfig`. Set a stable external base URL, the Laravel signing key (including available previous keys during rotation), and the processor's webhook secret. Mount `pipeline.ServeSource` at GET/HEAD `{base}/source/{attempt}/{proof}` and `pipeline.ServeWebhook` at POST `{base}/webhook/{attempt}`. Raw request bytes are required for HMAC verification. Apply `MaxWebhookBytes` to the webhook route and permit streaming responses on the source route.
 
